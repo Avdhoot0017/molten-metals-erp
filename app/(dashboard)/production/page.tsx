@@ -57,6 +57,7 @@ import {
   checkElementValue,
   LM6_ELEMENTS,
   elementsForSpec,
+  hasCompositionSpec,
   specStatus,
   type AlloyElement,
 } from "@/lib/composition";
@@ -188,7 +189,7 @@ interface PartLine {
 }
 
 /**
- * Whether a stored composition reading sits inside its LM6 limit. Stored values
+ * Whether a stored composition reading sits inside its alloy's limit. Stored values
  * carry a "%" suffix, and a batch may hold elements outside the table (older
  * batches allowed free-form keys), so anything unrecognised is left unjudged
  * rather than flagged.
@@ -900,6 +901,18 @@ export default function ProductionPage() {
    * grid, which is what every heat used to be judged by.
    */
   const specElements = elementsForSpec(resultGrade?.compositionSpec);
+  /*
+   * Whose limits the assay is being judged against, and whether they are
+   * really that alloy's.
+   *
+   * The element grid has always followed the declared result alloy, but every
+   * label on it said LM6 - so a heat coming out as LM16 was measured against
+   * LM16's limits under an LM6 heading, and against LM6's limits, still
+   * called LM6, when nobody had given LM16 any. The first was a lie about the
+   * figures; the second was a silent fallback. Both are now said out loud.
+   */
+  const specIsOwn = hasCompositionSpec(resultGrade?.compositionSpec);
+  const specLabel = specIsOwn && resultGrade ? resultGrade.name : "LM6";
 
   // Al is auto-filled from the balance, so it does not count as a reading
   const enteredElementCount = specElements.filter(
@@ -3242,19 +3255,34 @@ export default function ProductionPage() {
           </>
           )}
 
-          {/* LM6 chemical composition - fixed, named element fields */}
+          {/* The assay, measured against the limits of the alloy this heat is
+              declared to come out as - not against a fixed LM6 grid. */}
           {showMelt && (
           <>
           <div>
             <h4 className="mb-1 flex items-center gap-2 font-medium text-[var(--foreground)]">
               <FlaskConical className="h-4 w-4 text-[var(--primary)]" />
-              Chemical Composition &mdash; LM6
+              Chemical Composition &mdash; {specLabel}
             </h4>
             <p className="mb-3 text-sm text-[var(--muted-foreground)]">
               Optional. Fill in only the elements you measured &mdash; blanks
               are left out of the record, not saved as zero. Readings outside
-              the LM6 limit are flagged but still saved.
+              the {specLabel} limit are flagged but still saved.
             </p>
+            {/* The fallback, said rather than hidden: a heat judged against
+                another alloy's limits is worth knowing about, and the fix is
+                one screen away. */}
+            {resultGrade && !specIsOwn && (
+              <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  No element limits are set for {resultGrade.name}, so the LM6
+                  grid is shown and readings are judged against LM6. Set{" "}
+                  {resultGrade.name}&apos;s limits in Settings &rarr; Aluminium
+                  Types.
+                </span>
+              </div>
+            )}
 
             {/* A row per element, with the spec beside it.
                 Two facts are recorded, and they are not the same thing: what
@@ -3270,7 +3298,7 @@ export default function ProductionPage() {
                       Element
                     </th>
                     <th className="px-4 py-2.5 text-left text-sm font-semibold">
-                      LM6 limit
+                      {specLabel} limit
                     </th>
                     <th className="px-4 py-2.5 text-left text-sm font-semibold">
                       Actual %
@@ -4015,10 +4043,14 @@ export default function ProductionPage() {
            * The grade is looked up in the full list, retired ones included -
            * an old batch still names the alloy it was.
            */
-          const detailSpecElements = elementsForSpec(
-            allAlloyGrades.find((g) => g.id === selectedRecord.resultGrade?.id)
-              ?.compositionSpec
+          const detailSpecGrade = allAlloyGrades.find(
+            (g) => g.id === selectedRecord.resultGrade?.id
           );
+          const detailSpecElements = elementsForSpec(detailSpecGrade?.compositionSpec);
+          // Named, so the panel cannot say "the LM6 limit" about an LM16 heat
+          const detailSpecIsOwn = hasCompositionSpec(detailSpecGrade?.compositionSpec);
+          const detailSpecLabel =
+            detailSpecIsOwn && detailSpecGrade ? detailSpecGrade.name : "LM6";
           const outOfSpec = entries.filter(
             (e) => compositionSpecStatus(e.key, e.value, detailSpecElements) === "out"
           ).length;
@@ -4870,7 +4902,10 @@ export default function ProductionPage() {
                       Melt Quality
                     </h4>
                     <span className="text-xs text-[var(--muted-foreground)]">
-                      Density index and the assay
+                      Density index, and the assay against {detailSpecLabel}
+                      {!detailSpecIsOwn && detailSpecGrade
+                        ? ` (no limits set for ${detailSpecGrade.name})`
+                        : ""}
                     </span>
                   </div>
 
@@ -5010,8 +5045,8 @@ export default function ProductionPage() {
                       {outOfSpec > 0 && (
                         <p className="mt-2 text-xs text-amber-600">
                           {outOfSpec === 1
-                            ? "1 element is outside the LM6 limit"
-                            : `${outOfSpec} elements are outside the LM6 limit`}
+                            ? `1 element is outside the ${detailSpecLabel} limit`
+                            : `${outOfSpec} elements are outside the ${detailSpecLabel} limit`}
                         </p>
                       )}
                     </>
