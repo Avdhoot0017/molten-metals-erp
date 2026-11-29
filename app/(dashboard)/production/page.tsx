@@ -6,6 +6,7 @@ import {
   Factory,
   PackageCheck,
   Plus,
+  Trash2,
   Search,
   Filter,
   Download,
@@ -240,7 +241,9 @@ interface ProductionRecord {
       pouringWeight: number | null;
     };
   }>;
-  furnace?: { id: string; name: string } | null;
+  furnace?: { id: string; name: string; capacity?: number | null } | null;
+  /** The shop-floor employee who ran the heat. Null when never recorded. */
+  operator?: { id: string; name: string; employeeCode?: string } | null;
   composition?: unknown;
   densityAtmospheric?: number | null;
   densityVacuum?: number | null;
@@ -292,6 +295,108 @@ interface ProductionRecord {
   createdAt: string;
 }
 
+/**
+ * An admin's in-place correction of a saved batch, as typed.
+ *
+ * Weights are kg strings and counts are plain strings for the same reason the
+ * entry form keeps them that way: a half-typed "1." or an emptied box has to
+ * survive the keystroke, and turning text into grams on every render is what
+ * made a "1" read as 1000 kg once already.
+ *
+ * It exists so the figures can be corrected where they are being read. The
+ * alternative was a hand-written UPDATE against the database, which moves no
+ * stock, writes no log line and checks nothing - and that is precisely how a
+ * batch ended up claiming 290.5 kg left in a furnace charged with 89.5 kg.
+ */
+interface DetailDraft {
+  /** When the heat ran, as a datetime-local value in the browser's zone. */
+  date: string;
+  furnaceId: string;
+  operatorId: string;
+  resultGradeId: string;
+  charges: Array<{
+    key: string;
+    gradeId: string;
+    form: string;
+    /** kg, as typed */
+    weight: string;
+    fromHeel: boolean;
+  }>;
+  runnerRaiserScrap: string;
+  spillageScrap: string;
+  rejectedPartScrap: string;
+  metalRemaining: string;
+  items: Array<{
+    key: string;
+    partId: string;
+    quantityProduced: string;
+    goodParts: string;
+  }>;
+  densityAtmospheric: string;
+  densityVacuum: string;
+  /** The assay, as editable rows. An empty table clears the composition. */
+  composition: Array<{ key: string; symbol: string; value: string }>;
+  notes: string;
+}
+
+/**
+ * An ISO timestamp as a `datetime-local` input wants it, and back.
+ *
+ * `datetime-local` has no timezone, so it must be fed and read in the
+ * browser's own zone - handing it an ISO string with a Z shifts the time by
+ * the offset, which on a shop floor reads as a heat that ran five and a half
+ * hours earlier than it did.
+ */
+function toLocalInput(iso: string | Date): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+    `T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  );
+}
+
+/** A key that survives re-renders while a row is being typed into. */
+let detailRowSeq = 0;
+const detailRowKey = () => `d${++detailRowSeq}`;
+
+/** The batch as it stands, in the shape the panel edits. */
+function draftFromRecord(record: ProductionRecord): DetailDraft {
+  return {
+    date: toLocalInput(record.date),
+    furnaceId: record.furnace?.id ?? "",
+    operatorId: record.operator?.id ?? "",
+    resultGradeId: record.resultGrade?.id ?? "",
+    charges: (record.charges ?? []).map((line) => ({
+      key: line.id,
+      gradeId: line.grade.id,
+      form: line.form,
+      weight: weightToInput(line.weight),
+      fromHeel: line.fromHeel,
+    })),
+    runnerRaiserScrap: weightToInput(record.runnerRaiserScrap),
+    spillageScrap: weightToInput(record.spillageScrap),
+    rejectedPartScrap: weightToInput(record.rejectedPartScrap),
+    metalRemaining: weightToInput(record.metalRemaining ?? 0),
+    items: record.items.map((item) => ({
+      key: item.id,
+      partId: item.partId,
+      quantityProduced: String(item.quantityProduced),
+      goodParts: String(item.goodParts),
+    })),
+    densityAtmospheric: record.densityAtmospheric?.toString() ?? "",
+    densityVacuum: record.densityVacuum?.toString() ?? "",
+    composition: readComposition(record.composition).map((entry) => ({
+      key: detailRowKey(),
+      symbol: entry.key,
+      // Stored with its unit ("12%"); the input shows the number alone
+      value: entry.value.replace(/%\s*$/, ""),
+    })),
+    notes: record.notes ?? "",
+  };
+}
+
 export default function ProductionPage() {
   /**
    * A batch is entered over three moments, not one form. `batchModal` says
@@ -309,6 +414,16 @@ export default function ProductionPage() {
   );
   const [isViewModalOpen, setIsViewModalOpen] = React.useState(false);
   const [selectedRecord, setSelectedRecord] = React.useState<ProductionRecord | null>(null);
+  /*
+   * The detail panel's editable copy of the batch, plus the version it was
+   * opened with. The Update button appears only when the two differ, so
+   * reading a batch never looks like changing one.
+   */
+  const [detailDraft, setDetailDraft] = React.useState<DetailDraft | null>(null);
+  const [detailBaseline, setDetailBaseline] = React.useState("");
+  const [detailBusy, setDetailBusy] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [detailSaved, setDetailSaved] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(10);
@@ -415,7 +530,13 @@ export default function ProductionPage() {
   // on who is looking. Read once; the API enforces it regardless.
   const [role, setRole] = React.useState<string | null>(null);
   const [furnaces, setFurnaces] = React.useState<
-    Array<{ id: string; name: string; openBatches: number }>
+    Array<{
+      id: string;
+      name: string;
+      openBatches: number;
+      /** Grams the bhatti holds, or null when nobody has recorded it. */
+      capacity: number | null;
+    }>
   >([]);
   /**
    * Metal still sitting in a furnace from a previous heat, unclaimed.
@@ -760,7 +881,15 @@ export default function ProductionPage() {
     stockKnown &&
     draftGrade !== undefined &&
     parseWeightInput(chargeDraft.weight) + draftAlreadyAdded > draftStock;
-  const ingotChargeTotal = filledCharge.reduce((sum, l) => sum + l.weight, 0);
+  /*
+   * Everything charged from stock, whatever form it is in.
+   *
+   * Named for the ingot it used to be, back when scrap re-melt was a separate
+   * pair of boxes. It is now the sum of EVERY line, which matters because the
+   * total below used to add the scrap lines on top of this one and so counted
+   * re-melted scrap twice.
+   */
+  const chargedFromStockTotal = filledCharge.reduce((sum, l) => sum + l.weight, 0);
   /** The alloy this heat is declared to come out as. */
   const resultGrade = alloyGrades.find((g) => g.id === formData.resultGradeId);
   /*
@@ -802,11 +931,57 @@ export default function ProductionPage() {
   // only ever null when there is genuinely no leftover.
   const chosenHeel =
     usableHeels.find((h) => h.id === carriedFromId) ?? usableHeels[0] ?? null;
-  const carriedWeight = chosenHeel?.metalRemaining ?? 0;
+  /*
+   * The heel this heat is charged with.
+   *
+   * For a NEW batch it is the leftover waiting in the furnace. For one being
+   * amended it is whatever that batch was recorded as carrying in - read off
+   * the record, never off the waiting list. The waiting list holds UNCLAIMED
+   * leftovers, and a closed batch's own leftover is unclaimed until the next
+   * heat takes it: amending 26K07 was therefore offering 26K07 its own 92.05
+   * kg as an input, on top of the 29.05 kg it really carried in.
+   */
+  const carriedWeight = editingRecord
+    ? editingRecord.carriedInWeight ?? 0
+    : chosenHeel?.metalRemaining ?? 0;
 
-  // The charge is everything in the furnace. Only the first two came out of
-  // stock - the heel was deducted when the batch that left it was charged.
-  const totalCharge = ingotChargeTotal + scrapUsedTotal + carriedWeight;
+  /*
+   * The charge is everything in the furnace: every line that came out of
+   * stock, plus the heel already sitting there.
+   *
+   * `scrapUsedTotal` is NOT added - it is a subset of chargedFromStockTotal,
+   * kept only for the "of it re-melted scrap" caption. Adding it here counted
+   * every re-melted line twice, so a heat charged with 120 kg of ingot and
+   * 108 kg of scrap read as 336 kg.
+   */
+  const totalCharge = chargedFromStockTotal + carriedWeight;
+
+  /*
+   * The size of the chosen bhatti, and whether this charge fits.
+   *
+   * Null when the furnace has no capacity on record, in which case nothing is
+   * shown and nothing is blocked - the API takes the same view. Checking it
+   * here as well as server-side is not belt-and-braces for its own sake: the
+   * operator finds out while the figures are still on screen, instead of
+   * after a submit that throws the form away.
+   */
+  const furnaceCapacityG =
+    selectedFurnace?.capacity && selectedFurnace.capacity > 0
+      ? selectedFurnace.capacity
+      : null;
+  const chargeOverCapacity =
+    furnaceCapacityG !== null && totalCharge > furnaceCapacityG;
+  /*
+   * The leftover against the furnace, not against this batch's own charge.
+   *
+   * The charge is the obvious thing to compare it with, and the API does -
+   * but a charge can be corrected downwards afterwards, which leaves that
+   * comparison passing while the leftover stays impossible. The bhatti's own
+   * size does not move when the paperwork does.
+   */
+  const heelOverCapacity =
+    furnaceCapacityG !== null &&
+    parseWeightInput(formData.metalRemaining) > furnaceCapacityG;
 
   const resetForm = () => {
     setCarriedFromId(null);
@@ -1018,10 +1193,13 @@ export default function ProductionPage() {
    * raising it to fix an over-poured batch changed nothing.
    */
   const completionCharge = isAmending
-    ? totalCharge + (editingRecord?.carriedInWeight ?? 0)
+    ? // totalCharge already counts the heel, so adding carriedInWeight here
+      // put it in twice - 228 kg of charge plus a 29 kg heel read as 257 kg
+      // of charge and a 286 kg furnace
+      totalCharge
     : editingRecord
-    ? chargeOf(editingRecord)
-    : totalCharge;
+      ? chargeOf(editingRecord)
+      : totalCharge;
   const suggestedRemaining = suggestedHeel(
     completionCharge,
     expectedFromParts.poured
@@ -1148,6 +1326,14 @@ export default function ProductionPage() {
       );
       return;
     }
+    if (chargeOverCapacity && furnaceCapacityG !== null) {
+      setError(
+        `This charge comes to ${formatWeight(totalCharge)}, but ${
+          selectedFurnace?.name ?? "that furnace"
+        } only holds ${formatWeight(furnaceCapacityG)}.`
+      );
+      return;
+    }
     if (!formData.resultGradeId) {
       setError("Choose the alloy this heat comes out as");
       return;
@@ -1220,6 +1406,14 @@ export default function ProductionPage() {
   /** Stage 3 - count the castings and what is left in the furnace. */
   const handleRecordParts = async () => {
     if (!editingRecord) return;
+
+    if (heelOverCapacity && furnaceCapacityG !== null) {
+      setError(
+        `${formatWeight(parseWeightInput(formData.metalRemaining))} cannot be left in ` +
+          `${selectedFurnace?.name ?? "that furnace"} - it only holds ${formatWeight(furnaceCapacityG)}.`
+      );
+      return;
+    }
 
     /*
      * The only thing standing in the way: an unexplained overshoot.
@@ -1336,6 +1530,298 @@ export default function ProductionPage() {
       setError("Failed to save batch");
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  /** Open the detail panel on a batch, with an editable copy of its figures. */
+  const openDetail = (record: ProductionRecord) => {
+    const seeded = draftFromRecord(record);
+    setDetailDraft(seeded);
+    setDetailBaseline(JSON.stringify(seeded));
+    setDetailError(null);
+    setDetailSaved(false);
+  };
+
+  const closeDetail = () => {
+    setIsViewModalOpen(false);
+    setSelectedRecord(null);
+    setDetailDraft(null);
+    setDetailBaseline("");
+    setDetailError(null);
+    setDetailSaved(false);
+  };
+
+  /** Change one field of the draft. */
+  const editDetail = (patch: Partial<DetailDraft>) => {
+    setDetailSaved(false);
+    setDetailDraft((draft) => (draft ? { ...draft, ...patch } : draft));
+  };
+
+  /** Add a blank material row to the charge. */
+  const addDetailCharge = () => {
+    if (!detailDraft) return;
+    editDetail({
+      charges: [
+        ...detailDraft.charges,
+        {
+          key: detailRowKey(),
+          gradeId: allAlloyGrades[0]?.id ?? "",
+          form: "INGOT",
+          weight: "",
+          fromHeel: false,
+        },
+      ],
+    });
+  };
+
+  /** Add a blank part row to the output. */
+  const addDetailItem = () => {
+    if (!detailDraft) return;
+    editDetail({
+      items: [
+        ...detailDraft.items,
+        { key: detailRowKey(), partId: "", quantityProduced: "", goodParts: "" },
+      ],
+    });
+  };
+
+  /** Add a blank composition row. */
+  const addDetailElement = () => {
+    if (!detailDraft) return;
+    editDetail({
+      composition: [
+        ...detailDraft.composition,
+        { key: detailRowKey(), symbol: "", value: "" },
+      ],
+    });
+  };
+
+  /**
+   * Has anything actually been typed over?
+   *
+   * Compared as text against the copy the panel opened with, so putting a
+   * figure back the way it was makes the Update button go away again - which
+   * is the honest answer to "is there anything to save".
+   */
+  const detailDirty =
+    detailDraft !== null && JSON.stringify(detailDraft) !== detailBaseline;
+
+  /**
+   * Whether the detail panel offers its figures as inputs.
+   *
+   * Admins only, and only for a batch that has actually been closed: an open
+   * one is still being entered stage by stage, and the stage screens are
+   * where that belongs.
+   */
+  const canEditDetail =
+    isAdmin && detailDraft !== null && selectedRecord?.status === "COMPLETED";
+
+  /** The charge as the draft now stands, in grams. */
+  const detailChargeTotal = (detailDraft?.charges ?? []).reduce(
+    (sum, line) => sum + parseWeightInput(line.weight),
+    0
+  );
+
+  /*
+   * The output side of the balance, as the draft now stands.
+   *
+   * Good castings and scrap generated have no columns of their own - the
+   * first is counts times the part's weight, the second is the three scrap
+   * figures added up. They were being read off the SAVED record while the
+   * sections feeding them were being edited, so correcting a casting count
+   * left the Metal Balance showing the old answer and the panel looked as
+   * though those figures could not be changed at all.
+   */
+  const detailGoodWeight = (detailDraft?.items ?? []).reduce((sum, line) => {
+    const part = parts.find((p) => p.id === line.partId);
+    const qty = parseInt(line.quantityProduced) || 0;
+    // Clamped, so a half-typed "good" above the quantity cannot inflate the
+    // balance while it is being corrected
+    const good = Math.min(parseInt(line.goodParts) || 0, qty);
+    return sum + good * (part?.weightPerPiece ?? 0);
+  }, 0);
+  const detailScrapTotal = detailDraft
+    ? parseWeightInput(detailDraft.runnerRaiserScrap) +
+      parseWeightInput(detailDraft.spillageScrap) +
+      parseWeightInput(detailDraft.rejectedPartScrap)
+    : 0;
+  const detailScrapUsedTotal = (detailDraft?.charges ?? [])
+    .filter((line) => !line.fromHeel && line.form !== "INGOT")
+    .reduce((sum, line) => sum + parseWeightInput(line.weight), 0);
+
+  /**
+   * Save the corrected batch through the same amend endpoint the Update form
+   * uses, so there is one set of rules about what a batch may say - not one
+   * for the big form and a looser one for the panel.
+   */
+  const saveDetailEdits = async () => {
+    if (!selectedRecord || !detailDraft) return;
+
+    const heel = parseWeightInput(detailDraft.metalRemaining);
+    const furnaceOnRecord = furnaces.find(
+      (f) => f.id === selectedRecord.furnace?.id
+    );
+    const capacity =
+      furnaceOnRecord?.capacity && furnaceOnRecord.capacity > 0
+        ? furnaceOnRecord.capacity
+        : null;
+
+    /*
+     * The same three refusals the API makes, made here first so the admin
+     * hears them with the figures still on screen rather than after a round
+     * trip that throws the panel back to how it was.
+     */
+    if (detailChargeTotal <= 0) {
+      setDetailError("A batch has to be charged with something");
+      return;
+    }
+    if (heel > detailChargeTotal) {
+      setDetailError(
+        `${formatWeight(heel)} cannot be left in the furnace when only ${formatWeight(detailChargeTotal)} went into it.`
+      );
+      return;
+    }
+    if (capacity !== null && heel > capacity) {
+      setDetailError(
+        `${selectedRecord.furnace?.name ?? "That furnace"} only holds ${formatWeight(capacity)}.`
+      );
+      return;
+    }
+    if (capacity !== null && detailChargeTotal > capacity) {
+      setDetailError(
+        `The charge comes to ${formatWeight(detailChargeTotal)}, but ${selectedRecord.furnace?.name ?? "that furnace"} only holds ${formatWeight(capacity)}.`
+      );
+      return;
+    }
+    if (!detailDraft.date) {
+      setDetailError("A batch needs the date and time it ran");
+      return;
+    }
+    for (const line of detailDraft.charges) {
+      if (line.fromHeel) continue;
+      if (!line.gradeId) {
+        setDetailError("Choose the alloy for every material in the charge");
+        return;
+      }
+      if (parseWeightInput(line.weight) <= 0) {
+        setDetailError("Enter a weight for every material in the charge, or remove the row");
+        return;
+      }
+    }
+    if (detailDraft.items.length === 0) {
+      setDetailError("A batch needs at least one part");
+      return;
+    }
+    const seenParts = new Set<string>();
+    for (const line of detailDraft.items) {
+      const part = parts.find((p) => p.id === line.partId);
+      if (!line.partId) {
+        setDetailError("Choose a part for every row, or remove the row");
+        return;
+      }
+      // Two rows for one part would be two answers to one question
+      if (seenParts.has(line.partId)) {
+        setDetailError(`${part?.partCode ?? "That part"} is listed twice - merge the rows`);
+        return;
+      }
+      seenParts.add(line.partId);
+      const qty = parseInt(line.quantityProduced) || 0;
+      const good = parseInt(line.goodParts) || 0;
+      if (qty <= 0) {
+        setDetailError(`Enter the quantity produced for ${part?.partCode ?? "each part"}`);
+        return;
+      }
+      if (good > qty) {
+        setDetailError(
+          `Good parts cannot exceed quantity produced for ${part?.partCode ?? "a part"}`
+        );
+        return;
+      }
+    }
+    // The API refuses a lone density reading, so say so before the round trip
+    if (
+      Boolean(detailDraft.densityAtmospheric.trim()) !==
+      Boolean(detailDraft.densityVacuum.trim())
+    ) {
+      setDetailError(
+        "Enter both the atmospheric and vacuum density, or leave both blank"
+      );
+      return;
+    }
+
+    setDetailBusy(true);
+    setDetailError(null);
+    try {
+      const response = await fetch(`/api/production/${selectedRecord.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          stage: "amend",
+          // Sent as a full ISO timestamp so the server stores the instant the
+          // admin meant, not the text they typed
+          date: detailDraft.date
+            ? new Date(detailDraft.date).toISOString()
+            : undefined,
+          furnaceId: detailDraft.furnaceId || undefined,
+          operatorId: detailDraft.operatorId,
+          resultGradeId: detailDraft.resultGradeId,
+          /*
+           * Heel lines are left out: their weight and alloy belong to the
+           * batch the metal came from, and the API rebuilds that line from
+           * the source rather than trusting the browser for it.
+           */
+          charges: detailDraft.charges
+            .filter((line) => !line.fromHeel && parseWeightInput(line.weight) > 0)
+            .map((line) => ({
+              gradeId: line.gradeId,
+              form: line.form,
+              weight: parseWeightInput(line.weight),
+            })),
+          items: detailDraft.items.map((line) => ({
+            partId: line.partId,
+            quantityProduced: parseInt(line.quantityProduced) || 0,
+            goodParts: parseInt(line.goodParts) || 0,
+          })),
+          runnerRaiserScrap: parseWeightInput(detailDraft.runnerRaiserScrap),
+          spillageScrap: parseWeightInput(detailDraft.spillageScrap),
+          rejectedPartScrap: parseWeightInput(detailDraft.rejectedPartScrap),
+          metalRemaining: heel,
+          densityAtmospheric: detailDraft.densityAtmospheric || undefined,
+          densityVacuum: detailDraft.densityVacuum || undefined,
+          /*
+           * Only rows with both a symbol and a reading. A blank row is
+           * somebody who clicked Add and changed their mind, and an empty
+           * table is a deliberate "no assay" rather than a mistake.
+           */
+          composition: detailDraft.composition
+            .filter((row) => row.symbol.trim() && row.value.trim())
+            .map((row) => ({
+              key: row.symbol.trim(),
+              value: row.value.trim(),
+            })),
+          notes: detailDraft.notes,
+        }),
+      });
+      const data = await response.json();
+      if (!data.success) {
+        setDetailError(data.error || "Could not save the correction");
+        return;
+      }
+
+      // Show the saved batch, not the draft, so what is on screen is what is
+      // now on record - the server may have rounded or rebuilt the heel line
+      setSelectedRecord(data.data);
+      openDetail(data.data);
+      setDetailSaved(true);
+      await fetchRecords();
+      await fetchLookups();
+      // Correcting the castings changes what is on the shop floor
+      announcePiecesChanged();
+    } catch (err) {
+      console.error("Error correcting batch:", err);
+      setDetailError("Could not save the correction");
+    } finally {
+      setDetailBusy(false);
     }
   };
 
@@ -1508,6 +1994,28 @@ export default function ProductionPage() {
   /** Admin correction: the whole batch, saved in one request. */
   const handleAmendBatch = async () => {
     if (!editingRecord) return;
+
+    if (heelOverCapacity && furnaceCapacityG !== null) {
+      setError(
+        `${formatWeight(parseWeightInput(formData.metalRemaining))} cannot be left in ` +
+          `${selectedFurnace?.name ?? "that furnace"} - it only holds ${formatWeight(furnaceCapacityG)}.`
+      );
+      return;
+    }
+    /*
+     * A correction that drops the charge below the leftover is the exact
+     * shape of the worst data this system has had: a batch saying 89.5 kg
+     * went in and 290.5 kg stayed behind, whose leftover the next heat then
+     * melted. The API refuses it too - this is so the operator hears it
+     * before the form is submitted.
+     */
+    if (parseWeightInput(formData.metalRemaining) > totalCharge) {
+      setError(
+        `${formatWeight(parseWeightInput(formData.metalRemaining))} cannot be left in the ` +
+          `furnace when only ${formatWeight(totalCharge)} went into it. Fix the charge or the leftover.`
+      );
+      return;
+    }
 
     if (partLines.length === 0) {
       setError("A batch needs at least one part");
@@ -1886,6 +2394,9 @@ export default function ProductionPage() {
                           className="-ml-3"
                           onClick={() => {
                             setSelectedRecord(record);
+                            // Seeded here rather than in an effect, so the
+                            // panel opens with its figures already in place
+                            openDetail(record);
                             setIsViewModalOpen(true);
                           }}
                         >
@@ -2306,9 +2817,9 @@ export default function ProductionPage() {
                 <Package className="h-4 w-4 text-[var(--primary)]" />
                 Charged into the furnace
               </h4>
-              {ingotChargeTotal > 0 && (
+              {chargedFromStockTotal > 0 && (
                 <span className="text-sm font-medium text-[var(--foreground)]">
-                  {formatWeight(ingotChargeTotal)} added
+                  {formatWeight(chargedFromStockTotal)} added
                 </span>
               )}
             </div>
@@ -2534,8 +3045,18 @@ export default function ProductionPage() {
                         <span className="text-lg font-semibold leading-tight text-[var(--foreground)]">
                           {formatWeight(totalCharge)} of {resultGrade.name}
                         </span>
-                        <span className="text-xs text-[var(--muted-foreground)]">
-                          in the furnace once it is melted
+                        <span
+                          className={`text-xs ${
+                            chargeOverCapacity
+                              ? "font-medium text-[var(--error)]"
+                              : "text-[var(--muted-foreground)]"
+                          }`}
+                        >
+                          {furnaceCapacityG === null
+                            ? "in the furnace once it is melted"
+                            : chargeOverCapacity
+                              ? `over capacity - ${selectedFurnace?.name} holds ${formatWeight(furnaceCapacityG)}`
+                              : `of the ${formatWeight(furnaceCapacityG)} ${selectedFurnace?.name} holds`}
                         </span>
                       </>
                     ) : (
@@ -3032,6 +3553,11 @@ export default function ProductionPage() {
                     setFormData({ ...formData, metalRemaining: e.target.value });
                   }}
                   className="h-12"
+                  error={
+                    heelOverCapacity && furnaceCapacityG !== null
+                      ? `${selectedFurnace?.name ?? "This furnace"} only holds ${formatWeight(furnaceCapacityG)}`
+                      : undefined
+                  }
                 />
                 {/* Filled in as the counts are typed: everything charged less
                     everything poured. Typing over it makes the difference melt
@@ -3163,7 +3689,7 @@ export default function ProductionPage() {
                 {totalCharge > 0
                   ? `Charging ${formatWeight(totalCharge)}${
                       resultGrade ? ` as ${resultGrade.name}` : ""
-                    }${scrapUsedTotal === ingotChargeTotal && ingotChargeTotal > 0 ? " - all re-melted scrap" : ""}`
+                    }${scrapUsedTotal === chargedFromStockTotal && chargedFromStockTotal > 0 ? " - all re-melted scrap" : ""}`
                   : "Enter the metal charged into the furnace"}
               </span>
             ) : batchModal === "melt" ? (
@@ -3232,27 +3758,40 @@ export default function ProductionPage() {
           setSelectedRecord(null);
         }}
         title="Production Batch Details"
-        size="lg"
+        size="2xl"
       >
         {selectedRecord && (() => {
           // Everything charged in, everything that came back out. Derived here
           // so the panel can show the balance rather than a pile of figures.
-          const charge = chargeOf(selectedRecord);
-          const outputWeight = selectedRecord.items.reduce(
-            (sum, i) => sum + i.goodParts * (i.part.weightPerPiece ?? 0),
-            0
-          );
+          /*
+           * Every figure in the balance comes from the draft while an admin
+           * is correcting it, and from the record otherwise. One switch, so
+           * the two halves cannot disagree: a charge read live against a
+           * scrap total read from the database is not a balance, it is two
+           * unrelated numbers subtracted.
+           */
+          const live = canEditDetail && detailDraft !== null;
+          const charge = live ? detailChargeTotal : chargeOf(selectedRecord);
+          const outputWeight = live
+            ? detailGoodWeight
+            : selectedRecord.items.reduce(
+                (sum, i) => sum + i.goodParts * (i.part.weightPerPiece ?? 0),
+                0
+              );
+          const scrapOut = live ? detailScrapTotal : selectedRecord.totalScrap;
+          const heelLeft = live
+            ? parseWeightInput(detailDraft.metalRemaining)
+            : selectedRecord.metalRemaining ?? 0;
           // Metal still in the furnace is accounted for too - it did not
           // vanish, it just never left
-          const accounted =
-            outputWeight +
-            selectedRecord.totalScrap +
-            (selectedRecord.metalRemaining ?? 0);
+          const accounted = outputWeight + scrapOut + heelLeft;
           const meltLoss = charge - accounted;
           // Output exceeding the charge is impossible, but a rounding-level gap
           // is not worth shouting about - only a material one is called out.
           const impossibleBalance = meltLoss < 0 && Math.abs(meltLoss) > charge * 0.02;
-          const hasRemelt = selectedRecord.totalScrapUsed > 0;
+          const hasRemelt = live
+            ? detailScrapUsedTotal > 0
+            : selectedRecord.totalScrapUsed > 0;
           /*
            * What this heat was actually charged with, read from its own lines.
            * The three legacy columns can only name LM6, LM9 and LM25, so a
@@ -3283,38 +3822,65 @@ export default function ProductionPage() {
           const batchGrade =
             selectedRecord.resultGrade?.name ??
             gradeName(selectedRecord.ingotGrade);
-          const scrapRows = [
+          /*
+           * `field` names the draft key this row edits, so the editable cell
+           * does not need a switch on the label - a label is a caption, not
+           * an identifier, and translating one would have broken the mapping.
+           */
+          const scrapRows: Array<{
+            label: string;
+            used: number;
+            made: number;
+            field: "runnerRaiserScrap" | "spillageScrap" | "rejectedPartScrap";
+          }> = [
             {
               label: "Runner & Raiser",
               used: selectedRecord.runnerRaiserScrapUsed,
               made: selectedRecord.runnerRaiserScrap,
+              field: "runnerRaiserScrap",
             },
             {
               label: "Spillage",
               used: selectedRecord.spillageScrapUsed,
               made: selectedRecord.spillageScrap,
+              field: "spillageScrap",
             },
             {
               label: "Rejected Part",
               used: selectedRecord.rejectedPartScrapUsed,
               made: selectedRecord.rejectedPartScrap,
+              field: "rejectedPartScrap",
             },
           ];
 
           return (
             <div className="space-y-6">
-              {/* Identity - batch, when, where, who, and the headline yield */}
+              {/*
+                * Identity, then the batch's own attributes.
+                *
+                * One strip for "which batch is this and how did it do", and
+                * one card below for the four things that describe the heat.
+                * They were interleaved, which left the pickers squeezed into
+                * a column beside the yield badge.
+                */}
               <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg bg-[var(--muted)] p-4">
                 <div className="min-w-0">
                   <p className="font-mono text-lg font-bold text-[var(--foreground)]">
                     {selectedRecord.batchNumber}
                   </p>
                   <p className="mt-1 text-sm text-[var(--muted-foreground)]">
-                    {formatDateTime(new Date(selectedRecord.date))}
-                    {" · "}
-                    {selectedRecord.furnace?.name ?? "No furnace recorded"}
-                    {" · "}
-                    {selectedRecord.user.name}
+                    {!canEditDetail && (
+                      <>
+                        {formatDateTime(new Date(selectedRecord.date))}
+                        {" · "}
+                        {selectedRecord.furnace?.name ?? "No furnace recorded"}
+                        {selectedRecord.operator
+                          ? ` · run by ${selectedRecord.operator.name}`
+                          : ""}
+                        {" · "}
+                      </>
+                    )}
+                    Entered by {selectedRecord.user.name}
                   </p>
                 </div>
                 <div className="shrink-0 text-right">
@@ -3336,18 +3902,189 @@ export default function ProductionPage() {
                 </div>
               </div>
 
+              {/*
+                * The four things that describe the heat, in one row.
+                * Admin-only, and together rather than scattered: when a batch
+                * looks wrong these are the first answers checked.
+                */}
+              {canEditDetail && detailDraft && (
+                <section>
+                  <h4 className="mb-3 font-medium text-[var(--foreground)]">
+                    Batch Details
+                  </h4>
+                  <div className="grid gap-3 rounded-lg border border-[var(--border)] p-4 sm:grid-cols-2 lg:grid-cols-4">
+                    <Input
+                      label="Date and time it ran"
+                      type="datetime-local"
+                      className="h-10"
+                      value={detailDraft.date}
+                      onChange={(e) => editDetail({ date: e.target.value })}
+                      /* The batch number encodes the month, so moving a batch
+                         across one leaves the two disagreeing. Said, not
+                         refused: the admin may be fixing exactly that, and the
+                         number is the batch's identity. */
+                      error={
+                        detailDraft.date &&
+                        !selectedRecord.batchNumber.startsWith(
+                          batchPrefix(new Date(detailDraft.date))
+                        )
+                          ? "Numbered for a different month"
+                          : undefined
+                      }
+                    />
+                    <Select
+                      label="Furnace"
+                      className="h-10"
+                      value={detailDraft.furnaceId}
+                      onChange={(value) => editDetail({ furnaceId: value })}
+                      options={furnaces.map((f) => ({
+                        value: f.id,
+                        label: f.name,
+                      }))}
+                    />
+                    <Select
+                      label="Operator"
+                      className="h-10"
+                      value={detailDraft.operatorId}
+                      onChange={(value) => editDetail({ operatorId: value })}
+                      options={[
+                        { value: "", label: "Not recorded" },
+                        ...employees.map((e) => ({
+                          value: e.id,
+                          label: `${e.name} (${e.employeeCode})`,
+                        })),
+                      ]}
+                    />
+                    <Select
+                      label="Comes out as"
+                      className="h-10"
+                      value={detailDraft.resultGradeId}
+                      onChange={(value) => editDetail({ resultGradeId: value })}
+                      options={allAlloyGrades.map((g) => ({
+                        value: g.id,
+                        label: g.name,
+                      }))}
+                      helperText="Where the scrap and the leftover are booked"
+                    />
+                  </div>
+                </section>
+              )}
+
               {/* Metal balance - what went in against what came back */}
               <section>
-                <h4 className="mb-3 font-medium text-[var(--foreground)]">
-                  Metal Balance
-                </h4>
+                <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                  <h4 className="font-medium text-[var(--foreground)]">
+                    Metal Balance
+                  </h4>
+                  <span className="text-xs text-[var(--muted-foreground)]">
+                    Everything in, everything back out
+                  </span>
+                </div>
                 <div className="overflow-hidden rounded-lg border border-[var(--border)]">
                   {/*
                     * One row per material charged, naming its alloy and form.
                     * A mixed heat is the ordinary case now, so the rows are
                     * the record rather than a special case of it.
                     */}
-                  {gradeCharge.length > 0 ? (
+                  {canEditDetail && detailDraft ? (
+                    <>
+                      {/* Named columns, so a row of three pickers reads as a
+                          row rather than three unlabelled boxes */}
+                      <div className="hidden grid-cols-[7rem_minmax(0,1fr)_7rem_2.25rem] gap-2 border-b border-[var(--border)] bg-[var(--muted)] px-4 py-2 text-xs uppercase tracking-wide text-[var(--muted-foreground)] sm:grid">
+                        <span>Alloy</span>
+                        <span>Form</span>
+                        <span className="text-right">{WEIGHT_UNIT}</span>
+                        <span />
+                      </div>
+                      {detailDraft.charges.map((line, index) => {
+                        const setLine = (patch: Partial<typeof line>) => {
+                          const next = [...detailDraft.charges];
+                          next[index] = { ...line, ...patch };
+                          editDetail({ charges: next });
+                        };
+                        /* The heel belongs to the batch it came from.
+                           Changing its weight or alloy here would rewrite
+                           that batch's leftover behind its back, so it is
+                           shown and not offered. */
+                        if (line.fromHeel) {
+                          const heelGrade = allAlloyGrades.find(
+                            (g) => g.id === line.gradeId
+                          );
+                          return (
+                            <div
+                              key={line.key}
+                              className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
+                            >
+                              <span className="min-w-0 text-amber-700">
+                                {heelGrade?.name ?? "?"} carried over
+                                <span className="ml-1 text-xs text-[var(--muted-foreground)]">
+                                  from{" "}
+                                  {selectedRecord.carriedFrom?.batchNumber ??
+                                    "the last heat"}{" "}
+                                  - change it on that batch
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-medium text-amber-700">
+                                {formatWeight(parseWeightInput(line.weight))}
+                              </span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div
+                            key={line.key}
+                            className="grid items-center gap-2 px-4 py-2 text-sm sm:grid-cols-[7rem_minmax(0,1fr)_7rem_2.25rem]"
+                          >
+                            <Select
+                              className="h-9"
+                              value={line.gradeId}
+                              onChange={(value) => setLine({ gradeId: value })}
+                              options={allAlloyGrades.map((g) => ({
+                                value: g.id,
+                                label: g.name,
+                              }))}
+                            />
+                            <Select
+                              className="h-9 min-w-0"
+                              value={line.form}
+                              onChange={(value) => setLine({ form: value })}
+                              options={MATERIAL_FORMS.map((f) => ({
+                                value: f.form,
+                                label: f.label,
+                              }))}
+                            />
+                            <Input
+                              type="number"
+                              className="h-9 text-right"
+                              placeholder={WEIGHT_UNIT}
+                              value={line.weight}
+                              onChange={(e) => setLine({ weight: e.target.value })}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Remove this material"
+                              onClick={() =>
+                                editDetail({
+                                  charges: detailDraft.charges.filter(
+                                    (l) => l.key !== line.key
+                                  ),
+                                })
+                              }
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        );
+                      })}
+                      <div className="px-4 py-2">
+                        <Button variant="outline" size="sm" onClick={addDetailCharge}>
+                          <Plus className="mr-1.5 h-4 w-4" />
+                          Add material
+                        </Button>
+                      </div>
+                    </>
+                  ) : gradeCharge.length > 0 ? (
                     gradeCharge.map((g) => (
                       <div
                         key={`${g.grade}-${g.form}-${g.fromHeel}`}
@@ -3382,7 +4119,7 @@ export default function ProductionPage() {
                       </span>
                     </div>
                   )}
-                  {(selectedRecord.carriedInWeight ?? 0) > 0 && (
+                  {!canEditDetail && (selectedRecord.carriedInWeight ?? 0) > 0 && (
                     <div className="flex items-center justify-between px-4 py-2.5 text-sm">
                       <span className="text-amber-700">
                         Carried over from{" "}
@@ -3400,39 +4137,117 @@ export default function ProductionPage() {
                     <span className="font-medium text-[var(--foreground)]">
                       Total charge
                     </span>
-                    <span className="font-semibold">{formatWeight(charge)}</span>
+                    <span className="font-semibold">
+                      {formatWeight(canEditDetail ? detailChargeTotal : charge)}
+                    </span>
                   </div>
-                  {(selectedRecord.metalRemaining ?? 0) > 0 && (
-                    <div className="flex items-center justify-between px-4 py-2.5 text-sm">
-                      <span className="text-amber-700">
+                  {canEditDetail && detailDraft ? (
+                    <div className="flex items-center justify-between gap-3 px-4 py-2 text-sm">
+                      <span className="min-w-0 text-amber-700">
                         Left in the furnace
                         <span className="ml-1 text-xs text-[var(--muted-foreground)]">
                           {selectedRecord.carriedTo
-                            ? `(melted into ${selectedRecord.carriedTo.batchNumber})`
+                            ? `(melted into ${selectedRecord.carriedTo.batchNumber} - amend that batch to change it)`
                             : "(waiting for the next heat)"}
                         </span>
                       </span>
-                      <span className="font-medium text-amber-700">
-                        {formatWeight(selectedRecord.metalRemaining ?? 0)}
+                      <span className="flex shrink-0 items-center gap-2">
+                        <Input
+                          type="number"
+                          className="h-9 w-28 text-right"
+                          value={detailDraft.metalRemaining}
+                          /* A leftover the next heat has already melted is
+                             that batch's charge now. The API refuses it too. */
+                          disabled={Boolean(selectedRecord.carriedTo)}
+                          onChange={(e) =>
+                            editDetail({ metalRemaining: e.target.value })
+                          }
+                        />
+                        <span className="text-xs text-[var(--muted-foreground)]">
+                          {WEIGHT_UNIT}
+                        </span>
                       </span>
                     </div>
+                  ) : (
+                    (selectedRecord.metalRemaining ?? 0) > 0 && (
+                      <div className="flex items-center justify-between px-4 py-2.5 text-sm">
+                        <span className="text-amber-700">
+                          Left in the furnace
+                          <span className="ml-1 text-xs text-[var(--muted-foreground)]">
+                            {selectedRecord.carriedTo
+                              ? `(melted into ${selectedRecord.carriedTo.batchNumber})`
+                              : "(waiting for the next heat)"}
+                          </span>
+                        </span>
+                        <span className="font-medium text-amber-700">
+                          {formatWeight(selectedRecord.metalRemaining ?? 0)}
+                        </span>
+                      </div>
+                    )
                   )}
-                  <div className="flex items-center justify-between px-4 py-2.5 text-sm">
-                    <span className="text-[var(--muted-foreground)]">
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
+                    <span className="min-w-0 text-[var(--muted-foreground)]">
                       Good castings out
+                      {/* It has no column of its own - it is the castings
+                          kept, times what each one weighs. Said plainly, so
+                          an admin looking for an input here knows which two
+                          numbers to change instead. */}
+                      {live && (
+                        <span className="ml-1 text-xs">
+                          (counts x part weight - change them in Parts below)
+                        </span>
+                      )}
                     </span>
-                    <span className="font-medium">
+                    <span className="shrink-0 font-medium">
                       {formatWeight(outputWeight)}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between px-4 py-2.5 text-sm">
-                    <span className="text-[var(--muted-foreground)]">
-                      Scrap generated
-                    </span>
-                    <span className="font-medium">
-                      {formatWeight(selectedRecord.totalScrap)}
-                    </span>
-                  </div>
+                  {/*
+                    * Scrap generated is the three figures added up, so the
+                    * three are offered here rather than a total that cannot
+                    * be typed into. Same draft fields as the Scrap table
+                    * below - two views of one number, not two numbers.
+                    */}
+                  {live ? (
+                    <div className="px-4 py-2.5 text-sm">
+                      <div className="mb-2 flex items-center justify-between gap-3">
+                        <span className="text-[var(--muted-foreground)]">
+                          Scrap generated
+                        </span>
+                        <span className="font-medium">
+                          {formatWeight(scrapOut)}
+                        </span>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        {(
+                          [
+                            ["runnerRaiserScrap", "Runner & raiser"],
+                            ["spillageScrap", "Spillage"],
+                            ["rejectedPartScrap", "Rejected parts"],
+                          ] as const
+                        ).map(([field, label]) => (
+                          <Input
+                            key={field}
+                            label={label}
+                            type="number"
+                            className="h-9 text-right"
+                            placeholder={WEIGHT_UNIT}
+                            value={detailDraft[field]}
+                            onChange={(e) => editDetail({ [field]: e.target.value })}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between px-4 py-2.5 text-sm">
+                      <span className="text-[var(--muted-foreground)]">
+                        Scrap generated
+                      </span>
+                      <span className="font-medium">
+                        {formatWeight(selectedRecord.totalScrap)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2.5 text-sm">
                     <span className="text-[var(--muted-foreground)]">
                       {meltLoss < 0 ? "Unaccounted (over)" : "Melt loss"}
@@ -3458,9 +4273,16 @@ export default function ProductionPage() {
 
               {/* Parts made */}
               <section>
-                <h4 className="mb-3 font-medium text-[var(--foreground)]">
-                  Parts ({selectedRecord.items.length})
-                </h4>
+                <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                  <h4 className="font-medium text-[var(--foreground)]">
+                    Parts ({detailDraft && canEditDetail
+                      ? detailDraft.items.length
+                      : selectedRecord.items.length})
+                  </h4>
+                  <span className="text-xs text-[var(--muted-foreground)]">
+                    What was poured and what was kept
+                  </span>
+                </div>
                 <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
                   <table className="w-full text-sm">
                     <thead className="bg-[var(--muted)] text-left text-xs uppercase tracking-wide text-[var(--muted-foreground)]">
@@ -3473,26 +4295,95 @@ export default function ProductionPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {selectedRecord.items.map((item) => (
+                      {selectedRecord.items.map((item, index) => (
                         <tr
                           key={item.id}
                           className="border-t border-[var(--border)]"
                         >
-                          <td className="px-4 py-2.5">
-                            <span className="flex min-w-0 items-center gap-2">
-                              <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-xs">
-                                {item.part.partCode}
+                          <td className="px-4 py-2">
+                            {canEditDetail && detailDraft ? (
+                              <span className="flex items-center gap-1">
+                                <Select
+                                  className="h-9 min-w-0 flex-1"
+                                  value={detailDraft.items[index]?.partId ?? ""}
+                                  onChange={(value) => {
+                                    const next = [...detailDraft.items];
+                                    next[index] = { ...next[index], partId: value };
+                                    editDetail({ items: next });
+                                  }}
+                                  options={[
+                                    { value: "", label: "Choose a part" },
+                                    ...parts.map((part) => ({
+                                      value: part.id,
+                                      label: `${part.partCode} - ${part.name}`,
+                                    })),
+                                  ]}
+                                />
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  title="Remove this part"
+                                  onClick={() =>
+                                    editDetail({
+                                      items: detailDraft.items.filter(
+                                        (_, i) => i !== index
+                                      ),
+                                    })
+                                  }
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
                               </span>
-                              <span className="truncate font-medium">
-                                {item.part.name}
+                            ) : (
+                              <span className="flex min-w-0 items-center gap-2">
+                                <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-xs">
+                                  {item.part.partCode}
+                                </span>
+                                <span className="truncate font-medium">
+                                  {item.part.name}
+                                </span>
                               </span>
-                            </span>
+                            )}
                           </td>
-                          <td className="px-4 py-2.5 text-right">
-                            {item.quantityProduced}
+                          <td className="px-4 py-2 text-right">
+                            {canEditDetail && detailDraft ? (
+                              <Input
+                                type="number"
+                                className="ml-auto h-9 w-20 text-right"
+                                value={
+                                  detailDraft.items[index]?.quantityProduced ?? ""
+                                }
+                                onChange={(e) => {
+                                  const next = [...detailDraft.items];
+                                  next[index] = {
+                                    ...next[index],
+                                    quantityProduced: e.target.value,
+                                  };
+                                  editDetail({ items: next });
+                                }}
+                              />
+                            ) : (
+                              item.quantityProduced
+                            )}
                           </td>
-                          <td className="px-4 py-2.5 text-right text-green-700">
-                            {item.goodParts}
+                          <td className="px-4 py-2 text-right text-green-700">
+                            {canEditDetail && detailDraft ? (
+                              <Input
+                                type="number"
+                                className="ml-auto h-9 w-20 text-right"
+                                value={detailDraft.items[index]?.goodParts ?? ""}
+                                onChange={(e) => {
+                                  const next = [...detailDraft.items];
+                                  next[index] = {
+                                    ...next[index],
+                                    goodParts: e.target.value,
+                                  };
+                                  editDetail({ items: next });
+                                }}
+                              />
+                            ) : (
+                              item.goodParts
+                            )}
                           </td>
                           <td
                             className={`px-4 py-2.5 text-right ${
@@ -3501,28 +4392,142 @@ export default function ProductionPage() {
                                 : "text-[var(--muted-foreground)]"
                             }`}
                           >
-                            {item.rejectedParts}
+                            {canEditDetail && detailDraft
+                              ? Math.max(
+                                  0,
+                                  (parseInt(
+                                    detailDraft.items[index]?.quantityProduced ?? "0"
+                                  ) || 0) -
+                                    (parseInt(
+                                      detailDraft.items[index]?.goodParts ?? "0"
+                                    ) || 0)
+                                )
+                              : item.rejectedParts}
                           </td>
                           <td className="px-4 py-2.5 text-right">
                             {formatWeight(
-                              item.goodParts * (item.part.weightPerPiece ?? 0)
+                              (canEditDetail && detailDraft
+                                ? parseInt(detailDraft.items[index]?.goodParts ?? "0") || 0
+                                : item.goodParts) * (item.part.weightPerPiece ?? 0)
                             )}
                           </td>
                         </tr>
                       ))}
+                      {/* Rows added since the panel opened: the record has no
+                          item for them yet, so they are rendered from the
+                          draft alone. */}
+                      {canEditDetail &&
+                        detailDraft &&
+                        detailDraft.items.slice(selectedRecord.items.length).map((line, offset) => {
+                          const index = selectedRecord.items.length + offset;
+                          const part = parts.find((pt) => pt.id === line.partId);
+                          const setLine = (patch: Partial<typeof line>) => {
+                            const next = [...detailDraft.items];
+                            next[index] = { ...line, ...patch };
+                            editDetail({ items: next });
+                          };
+                          const qty = parseInt(line.quantityProduced) || 0;
+                          const good = parseInt(line.goodParts) || 0;
+                          return (
+                            <tr key={line.key} className="border-t border-[var(--border)]">
+                              <td className="px-4 py-2">
+                                <span className="flex items-center gap-1">
+                                  <Select
+                                    className="h-9 min-w-0 flex-1"
+                                    value={line.partId}
+                                    onChange={(value) => setLine({ partId: value })}
+                                    options={[
+                                      { value: "", label: "Choose a part" },
+                                      ...parts.map((pt) => ({
+                                        value: pt.id,
+                                        label: `${pt.partCode} - ${pt.name}`,
+                                      })),
+                                    ]}
+                                  />
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    title="Remove this part"
+                                    onClick={() =>
+                                      editDetail({
+                                        items: detailDraft.items.filter(
+                                          (l) => l.key !== line.key
+                                        ),
+                                      })
+                                    }
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </Button>
+                                </span>
+                              </td>
+                              <td className="px-4 py-2 text-right">
+                                <Input
+                                  type="number"
+                                  className="ml-auto h-9 w-20 text-right"
+                                  value={line.quantityProduced}
+                                  onChange={(e) =>
+                                    setLine({ quantityProduced: e.target.value })
+                                  }
+                                />
+                              </td>
+                              <td className="px-4 py-2 text-right text-green-700">
+                                <Input
+                                  type="number"
+                                  className="ml-auto h-9 w-20 text-right"
+                                  value={line.goodParts}
+                                  onChange={(e) => setLine({ goodParts: e.target.value })}
+                                />
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-[var(--muted-foreground)]">
+                                {Math.max(0, qty - good)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right">
+                                {formatWeight(good * (part?.weightPerPiece ?? 0))}
+                              </td>
+                            </tr>
+                          );
+                        })}
                     </tbody>
-                    {selectedRecord.items.length > 1 && (
+                    {(live
+                      ? detailDraft.items.length > 1
+                      : selectedRecord.items.length > 1) && (
                       <tfoot className="border-t border-[var(--border)] bg-[var(--muted)] font-medium">
                         <tr>
                           <td className="px-4 py-2.5">Total</td>
                           <td className="px-4 py-2.5 text-right">
-                            {selectedRecord.quantityProduced}
+                            {live
+                              ? detailDraft.items.reduce(
+                                  (n, l) => n + (parseInt(l.quantityProduced) || 0),
+                                  0
+                                )
+                              : selectedRecord.quantityProduced}
                           </td>
                           <td className="px-4 py-2.5 text-right">
-                            {selectedRecord.goodParts}
+                            {live
+                              ? detailDraft.items.reduce(
+                                  (n, l) =>
+                                    n +
+                                    Math.min(
+                                      parseInt(l.goodParts) || 0,
+                                      parseInt(l.quantityProduced) || 0
+                                    ),
+                                  0
+                                )
+                              : selectedRecord.goodParts}
                           </td>
                           <td className="px-4 py-2.5 text-right">
-                            {selectedRecord.rejectedParts}
+                            {live
+                              ? detailDraft.items.reduce((n, l) => {
+                                  const qty = parseInt(l.quantityProduced) || 0;
+                                  return (
+                                    n +
+                                    Math.max(
+                                      0,
+                                      qty - Math.min(parseInt(l.goodParts) || 0, qty)
+                                    )
+                                  );
+                                }, 0)
+                              : selectedRecord.rejectedParts}
                           </td>
                           <td className="px-4 py-2.5 text-right">
                             {formatWeight(outputWeight)}
@@ -3532,13 +4537,24 @@ export default function ProductionPage() {
                     )}
                   </table>
                 </div>
+                {canEditDetail && (
+                  <div className="mt-2">
+                    <Button variant="outline" size="sm" onClick={addDetailItem}>
+                      <Plus className="mr-1.5 h-4 w-4" />
+                      Add part
+                    </Button>
+                  </div>
+                )}
               </section>
 
               {/* Scrap, per type - re-melted in and generated out side by side */}
               <section>
-                <h4 className="mb-3 font-medium text-[var(--foreground)]">
-                  Scrap
-                </h4>
+                <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                  <h4 className="font-medium text-[var(--foreground)]">Scrap</h4>
+                  <span className="text-xs text-[var(--muted-foreground)]">
+                    Re-melted in, and generated out as {batchGrade}
+                  </span>
+                </div>
                 <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
                   <table className="w-full text-sm">
                     <thead className="bg-[var(--muted)] text-left text-xs uppercase tracking-wide text-[var(--muted-foreground)]">
@@ -3563,7 +4579,10 @@ export default function ProductionPage() {
                     </thead>
                     <tbody>
                       {scrapRows.map((row) => {
-                        const net = row.made - row.used;
+                        const made = live
+                          ? parseWeightInput(detailDraft[row.field])
+                          : row.made;
+                        const net = made - row.used;
                         return (
                           <tr
                             key={row.label}
@@ -3576,7 +4595,12 @@ export default function ProductionPage() {
                               </td>
                             )}
                             <td className="px-4 py-2.5 text-right">
-                              {formatWeight(row.made)}
+                              {/* Shown live but not typed into: the box for
+                                  it is in Metal Balance above, and two inputs
+                                  for one figure is one too many. */}
+                              {formatWeight(
+                                live ? parseWeightInput(detailDraft[row.field]) : row.made
+                              )}
                             </td>
                             {hasRemelt && (
                               <td
@@ -3597,23 +4621,29 @@ export default function ProductionPage() {
                         <td className="px-4 py-2.5">Total</td>
                         {hasRemelt && (
                           <td className="px-4 py-2.5 text-right">
-                            {formatWeight(selectedRecord.totalScrapUsed)}
+                            {formatWeight(
+                              live ? detailScrapUsedTotal : selectedRecord.totalScrapUsed
+                            )}
                           </td>
                         )}
                         <td className="px-4 py-2.5 text-right">
-                          {formatWeight(selectedRecord.totalScrap)}
+                          {formatWeight(scrapOut)}
                         </td>
                         {hasRemelt && (
                           <td className="px-4 py-2.5 text-right">
-                            {selectedRecord.totalScrap -
-                              selectedRecord.totalScrapUsed <
+                            {scrapOut -
+                              (live
+                                ? detailScrapUsedTotal
+                                : selectedRecord.totalScrapUsed) <
                             0
                               ? "-"
                               : "+"}
                             {formatWeight(
                               Math.abs(
-                                selectedRecord.totalScrap -
-                                  selectedRecord.totalScrapUsed
+                                scrapOut -
+                                  (live
+                                    ? detailScrapUsedTotal
+                                    : selectedRecord.totalScrapUsed)
                               )
                             )}
                           </td>
@@ -3625,13 +4655,99 @@ export default function ProductionPage() {
               </section>
 
               {/* Melt quality and composition, only when they were recorded */}
-              {(selectedRecord.densityIndex != null || entries.length > 0) && (
+              {(canEditDetail ||
+                selectedRecord.densityIndex != null ||
+                entries.length > 0) && (
                 <section>
-                  <h4 className="mb-3 font-medium text-[var(--foreground)]">
-                    Melt Quality
-                  </h4>
+                  <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                    <h4 className="font-medium text-[var(--foreground)]">
+                      Melt Quality
+                    </h4>
+                    <span className="text-xs text-[var(--muted-foreground)]">
+                      Density index and the assay
+                    </span>
+                  </div>
 
-                  {selectedRecord.densityIndex != null && (
+                  {canEditDetail && detailDraft && (
+                    <div className="mb-3 space-y-3 rounded-lg border border-[var(--border)] p-3">
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <Input
+                          label="Density - atmospheric (rho A)"
+                          type="number"
+                          className="h-10"
+                          value={detailDraft.densityAtmospheric}
+                          onChange={(e) =>
+                            editDetail({ densityAtmospheric: e.target.value })
+                          }
+                        />
+                        <Input
+                          label="Density - vacuum (rho B)"
+                          type="number"
+                          className="h-10"
+                          value={detailDraft.densityVacuum}
+                          onChange={(e) =>
+                            editDetail({ densityVacuum: e.target.value })
+                          }
+                        />
+                      </div>
+                      {/* Both or neither: the index cannot be worked out from
+                          one sample, and the API refuses a lone reading. */}
+                      <p className="text-xs text-[var(--muted-foreground)]">
+                        Enter both readings or leave both blank. The density
+                        index is recalculated from them.
+                      </p>
+
+                      <div className="space-y-2">
+                        {detailDraft.composition.map((row, index) => {
+                          const setRow = (patch: Partial<typeof row>) => {
+                            const next = [...detailDraft.composition];
+                            next[index] = { ...row, ...patch };
+                            editDetail({ composition: next });
+                          };
+                          return (
+                            <div key={row.key} className="flex items-center gap-2">
+                              <Input
+                                className="h-9 w-24"
+                                placeholder="Si"
+                                value={row.symbol}
+                                onChange={(e) => setRow({ symbol: e.target.value })}
+                              />
+                              <Input
+                                className="h-9 min-w-0 flex-1"
+                                type="number"
+                                placeholder="12"
+                                value={row.value}
+                                onChange={(e) => setRow({ value: e.target.value })}
+                              />
+                              <span className="text-sm text-[var(--muted-foreground)]">
+                                %
+                              </span>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="Remove this element"
+                                onClick={() =>
+                                  editDetail({
+                                    composition: detailDraft.composition.filter(
+                                      (r) => r.key !== row.key
+                                    ),
+                                  })
+                                }
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          );
+                        })}
+                        <Button variant="outline" size="sm" onClick={addDetailElement}>
+                          <Plus className="mr-1.5 h-4 w-4" />
+                          Add element
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {!canEditDetail && selectedRecord.densityIndex != null && (
                     <div className="mb-3 flex items-center justify-between rounded-lg border border-[var(--border)] px-4 py-3">
                       <div>
                         <p className="text-sm text-[var(--muted-foreground)]">
@@ -3651,7 +4767,7 @@ export default function ProductionPage() {
                     </div>
                   )}
 
-                  {entries.length > 0 && (
+                  {!canEditDetail && entries.length > 0 && (
                     <>
                       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
                         {entries.map((entry) => {
@@ -3697,37 +4813,81 @@ export default function ProductionPage() {
                 </section>
               )}
 
-              {selectedRecord.notes && (
+              {canEditDetail && detailDraft ? (
                 <section>
                   <h4 className="mb-2 font-medium text-[var(--foreground)]">
                     Notes
                   </h4>
-                  <p className="rounded-lg bg-[var(--muted)] p-3 text-[var(--muted-foreground)]">
-                    {selectedRecord.notes}
-                  </p>
+                  <textarea
+                    rows={3}
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--background)] p-3 text-sm text-[var(--foreground)] outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20"
+                    placeholder="Why the figures are what they are - who changed what, and on whose word"
+                    value={detailDraft.notes}
+                    onChange={(e) => editDetail({ notes: e.target.value })}
+                  />
                 </section>
+              ) : (
+                selectedRecord.notes && (
+                  <section>
+                    <h4 className="mb-2 font-medium text-[var(--foreground)]">
+                      Notes
+                    </h4>
+                    <p className="rounded-lg bg-[var(--muted)] p-3 text-[var(--muted-foreground)]">
+                      {selectedRecord.notes}
+                    </p>
+                  </section>
+                )
               )}
             </div>
           );
         })()}
 
-        <ModalFooter className="justify-between">
-          <span className="min-w-0 truncate text-sm text-[var(--muted-foreground)]">
-            {selectedRecord
-              ? `${selectedRecord.batchNumber} · ${formatDate(
-                  new Date(selectedRecord.date)
-                )}`
-              : ""}
-          </span>
-          <Button
-            variant="secondary"
-            onClick={() => {
-              setIsViewModalOpen(false);
-              setSelectedRecord(null);
-            }}
-          >
-            Close
-          </Button>
+        <ModalFooter className="flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <span className="block min-w-0 truncate text-sm text-[var(--muted-foreground)]">
+              {selectedRecord
+                ? `${selectedRecord.batchNumber} · ${formatDate(
+                    new Date(selectedRecord.date)
+                  )}`
+                : ""}
+            </span>
+            {/* Said here, next to the button that acts on it */}
+            {detailError ? (
+              <span className="mt-0.5 block text-sm font-medium text-[var(--error)]">
+                {detailError}
+              </span>
+            ) : detailSaved ? (
+              <span className="mt-0.5 block text-sm font-medium text-[var(--success)]">
+                Saved - stock and the batch have both been corrected
+              </span>
+            ) : canEditDetail && !detailDirty ? (
+              <span className="mt-0.5 block text-xs text-[var(--muted-foreground)]">
+                Admin: every figure here can be corrected - the charge, the
+                castings, the scrap, the leftover and the assay.
+              </span>
+            ) : null}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Only once something has actually changed: a panel that always
+                offers to save invites saving nothing over something. */}
+            {canEditDetail && detailDirty && (
+              <>
+                <Button
+                  variant="ghost"
+                  disabled={detailBusy}
+                  onClick={() => selectedRecord && openDetail(selectedRecord)}
+                >
+                  Undo changes
+                </Button>
+                <Button onClick={saveDetailEdits} disabled={detailBusy}>
+                  {detailBusy ? "Saving..." : "Update batch"}
+                </Button>
+              </>
+            )}
+            <Button variant="secondary" onClick={closeDetail}>
+              Close
+            </Button>
+          </div>
         </ModalFooter>
       </Modal>
     </div>

@@ -812,9 +812,25 @@ model CustomerOrderItem {
 // Melting furnace (bhatti) a production batch was run on.
 // Names are managed by an admin in Settings.
 model Furnace {
-  id        String   @id @default(cuid())
-  name      String   @unique
-  isActive  Boolean  @default(true)
+  id       String  @id @default(cuid())
+  name     String  @unique
+  isActive Boolean @default(true)
+
+  /**
+   * How much metal this bhatti holds, in grams.
+   *
+   * Null means nobody has recorded it, which is honest rather than tidy: a
+   * default would be an invention, and 0 would claim the furnace holds
+   * nothing. Every capacity check skips a furnace with no figure, so batches
+   * on an unmeasured furnace behave exactly as they did before this existed.
+   *
+   * Once it IS set, it is the ceiling on two things: what may be charged into
+   * a heat, and how much metal may be said to be left in the furnace when the
+   * heat closes. The second is the one that matters - a leftover larger than
+   * the furnace is how 201 kg of metal that never existed got carried into a
+   * later batch.
+   */
+  capacity Float?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
