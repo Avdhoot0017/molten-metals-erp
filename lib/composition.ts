@@ -194,6 +194,27 @@ export const LM6_RESERVED_KEYS = new Set(
  * against its own - judging an LM25 heat by LM6 limits is how a melt passes
  * on paper and fails in the casting.
  */
+/**
+ * Whether an alloy has element limits of its own on record.
+ *
+ * `elementsForSpec` falls back to the LM6 grid when it has nothing, which is
+ * the right thing to SHOW - a heat still has a composition worth recording -
+ * but the wrong thing to CLAIM. Without this the screens called every grid
+ * "the LM6 limit", so a heat coming out as LM16 was measured against limits
+ * labelled LM6, whether or not LM16 had any of its own.
+ */
+export function hasCompositionSpec(spec: unknown): boolean {
+  return (
+    Array.isArray(spec) &&
+    spec.some(
+      (raw) =>
+        raw &&
+        typeof raw === "object" &&
+        String((raw as Record<string, unknown>).symbol ?? "").trim() !== ""
+    )
+  );
+}
+
 export function elementsForSpec(spec: unknown): AlloyElement[] {
   if (!Array.isArray(spec) || spec.length === 0) return LM6_ELEMENTS;
   const elements: AlloyElement[] = [];
