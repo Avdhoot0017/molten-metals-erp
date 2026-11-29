@@ -80,6 +80,17 @@ export async function GET() {
     });
 
     /*
+     * The alloys this foundry runs, read once and used by every split in this
+     * handler - the charge breakdown just below, and the stock splits further
+     * down. Declared here, above its first use: it was declared after the
+     * charge breakdown and the breakdown closed over it, which threw
+     * "Cannot access 'grades' before initialization" on every dashboard load.
+     * A grade the admin added today has stock lines like any other, so the
+     * list cannot be a constant or its metal would be invisible here.
+     */
+    const grades = await activeGrades();
+
+    /*
      * What was charged today and this month, by alloy.
      *
      * Read from the charge rows rather than the three per-grade columns on the
@@ -165,13 +176,6 @@ export async function GET() {
     // Every ingot grade rolls up into one headline ingot figure, and the grades
     // are also sent through separately - LM6, LM9 and LM25 are different metal,
     // so a single ingot number hides which alloy is actually running out.
-    /*
-     * The alloys this foundry runs, read once and used for every split below.
-     * A grade the admin added today has stock lines like any other, so the
-     * list cannot be a constant or its metal would be invisible here.
-     */
-    const grades = await activeGrades();
-
     const ingotStock = totalIngot(inventoryMap, grades);
     const ingotByGrade = ingotSplit(inventoryMap, grades);
 
