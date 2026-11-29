@@ -2,7 +2,9 @@
 
 import * as React from "react";
 import {
+  ArrowLeft,
   ArrowRight,
+  Check,
   Factory,
   PackageCheck,
   Plus,
@@ -1533,6 +1535,53 @@ export default function ProductionPage() {
     }
   };
 
+  /*
+   * The batch an admin has asked to delete, held until they confirm.
+   *
+   * Deleting is not an edit: the stock movements are reversed, the castings
+   * come back off the shop floor and the row goes. So the dialog says what
+   * will happen to each of those before it happens, and the batch number has
+   * to be typed to arm the button - a misclick in a table of similar-looking
+   * rows should not be able to destroy a heat.
+   */
+  const [deleting, setDeleting] = React.useState<ProductionRecord | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = React.useState("");
+  const [deleteBusy, setDeleteBusy] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
+
+  const askDelete = (record: ProductionRecord) => {
+    setDeleting(record);
+    setDeleteConfirmText("");
+    setDeleteError(null);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      const response = await fetch(`/api/production/${deleting.id}`, {
+        method: "DELETE",
+      });
+      const data = await response.json();
+      if (!data.success) {
+        setDeleteError(data.error || "Could not delete the batch");
+        return;
+      }
+      setDeleting(null);
+      // The panel may be open on the batch that has just gone
+      if (selectedRecord?.id === deleting.id) closeDetail();
+      await fetchRecords();
+      await fetchLookups();
+      announcePiecesChanged();
+    } catch (err) {
+      console.error("Error deleting batch:", err);
+      setDeleteError("Could not delete the batch");
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   /** Open the detail panel on a batch, with an editable copy of its figures. */
   const openDetail = (record: ProductionRecord) => {
     const seeded = draftFromRecord(record);
@@ -2405,6 +2454,17 @@ export default function ProductionPage() {
                         {/* An open batch is carried forward stage by stage.
                             A completed one is not a stage any more, so an
                             admin gets a single Update opening the whole batch. */}
+                        {isAdmin && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="Delete this batch"
+                            className="text-[var(--error)] hover:bg-red-50"
+                            onClick={() => askDelete(record)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        )}
                         {record.status === "COMPLETED"
                           ? isAdmin && (
                               <Button
@@ -3750,6 +3810,152 @@ export default function ProductionPage() {
         </ModalFooter>
       </Modal>
 
+      {/*
+        * Deleting a batch.
+        *
+        * Spelled out rather than asked as "are you sure": the figures shown
+        * are worked out from this batch's own charge lines, so the admin sees
+        * the exact kilos going back to stock and the exact castings coming
+        * off the floor before any of it happens.
+        */}
+      <Modal
+        isOpen={deleting !== null}
+        onClose={() => setDeleting(null)}
+        title="Delete this batch?"
+        size="lg"
+      >
+        {deleting && (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-[var(--muted)] p-4">
+              <p className="font-mono text-lg font-bold">{deleting.batchNumber}</p>
+              <p className="mt-1 text-sm text-[var(--muted-foreground)]">
+                {formatDateTime(new Date(deleting.date))}
+                {deleting.furnace ? ` · ${deleting.furnace.name}` : ""}
+              </p>
+            </div>
+
+            <div>
+              <p className="mb-2 text-sm font-medium text-[var(--foreground)]">
+                This will happen, in one step:
+              </p>
+              <ul className="space-y-2 text-sm">
+                {/* Charged metal goes back on the shelf it came off */}
+                {(deleting.charges ?? [])
+                  .filter((line) => !line.fromHeel)
+                  .map((line) => (
+                    <li key={line.id} className="flex items-start gap-2">
+                      <ArrowLeft className="mt-0.5 h-4 w-4 shrink-0 text-green-600" />
+                      <span>
+                        <strong>{formatWeight(line.weight)}</strong> of{" "}
+                        {line.grade.name}{" "}
+                        {formSpec(line.form as MaterialForm).label.toLowerCase()}{" "}
+                        goes back into stock
+                      </span>
+                    </li>
+                  ))}
+                {/* Scrap it generated is taken back off */}
+                {deleting.totalScrap > 0 && (
+                  <li className="flex items-start gap-2">
+                    <ArrowLeft className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      <strong>{formatWeight(deleting.totalScrap)}</strong> of{" "}
+                      {deleting.resultGrade?.name ?? gradeName(deleting.ingotGrade)}{" "}
+                      scrap it produced is taken back out of stock
+                    </span>
+                  </li>
+                )}
+                {deleting.goodParts > 0 && (
+                  <li className="flex items-start gap-2">
+                    <ArrowLeft className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      <strong>{deleting.goodParts} castings</strong> come back off
+                      the shop floor. Refused if a station has already worked
+                      them.
+                    </span>
+                  </li>
+                )}
+                {(deleting.carriedInWeight ?? 0) > 0 && (
+                  <li className="flex items-start gap-2">
+                    <ArrowLeft className="mt-0.5 h-4 w-4 shrink-0 text-[var(--muted-foreground)]" />
+                    <span>
+                      The{" "}
+                      <strong>{formatWeight(deleting.carriedInWeight ?? 0)}</strong>{" "}
+                      heel from{" "}
+                      {deleting.carriedFrom?.batchNumber ?? "the previous heat"}{" "}
+                      becomes unclaimed again, ready for another heat
+                    </span>
+                  </li>
+                )}
+                <li className="flex items-start gap-2">
+                  <Trash2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--error)]" />
+                  <span>
+                    The batch, its {deleting.items.length} part{" "}
+                    {deleting.items.length === 1 ? "line" : "lines"} and its charge
+                    lines are deleted
+                  </span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <Check className="mt-0.5 h-4 w-4 shrink-0 text-[var(--muted-foreground)]" />
+                  <span className="text-[var(--muted-foreground)]">
+                    The stock history is kept - every reversal is written to the
+                    inventory log against this batch number, so the trail
+                    survives the batch
+                  </span>
+                </li>
+              </ul>
+            </div>
+
+            {deleting.carriedTo && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-[var(--error)]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  {deleting.carriedTo.batchNumber} was charged with the metal
+                  this batch left in the furnace, so this one cannot be deleted.
+                  Delete or amend {deleting.carriedTo.batchNumber} first.
+                </span>
+              </div>
+            )}
+
+            <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm font-medium text-[var(--error)]">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>This cannot be undone. There is no way to put the batch back.</span>
+            </div>
+
+            {deleteError && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-[var(--error)]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <Input
+              label={`Type ${deleting.batchNumber} to confirm`}
+              placeholder={deleting.batchNumber}
+              value={deleteConfirmText}
+              onChange={(e) => setDeleteConfirmText(e.target.value)}
+              className="h-12"
+            />
+          </div>
+        )}
+        <ModalFooter>
+          <Button variant="secondary" onClick={() => setDeleting(null)}>
+            Keep it
+          </Button>
+          <Button
+            variant="destructive"
+            onClick={confirmDelete}
+            disabled={
+              deleteBusy ||
+              !deleting ||
+              Boolean(deleting.carriedTo) ||
+              deleteConfirmText.trim() !== deleting?.batchNumber
+            }
+          >
+            {deleteBusy ? "Deleting..." : "Delete batch"}
+          </Button>
+        </ModalFooter>
+      </Modal>
+
       {/* View Production Details Modal */}
       <Modal
         isOpen={isViewModalOpen}
@@ -4818,9 +5024,8 @@ export default function ProductionPage() {
                   <h4 className="mb-2 font-medium text-[var(--foreground)]">
                     Notes
                   </h4>
-                  <textarea
+                  <Textarea
                     rows={3}
-                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--background)] p-3 text-sm text-[var(--foreground)] outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20"
                     placeholder="Why the figures are what they are - who changed what, and on whose word"
                     value={detailDraft.notes}
                     onChange={(e) => editDetail({ notes: e.target.value })}

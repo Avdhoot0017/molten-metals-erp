@@ -1348,9 +1348,18 @@ export async function DELETE(
     }
 
     const { id } = await ctx.params;
+    /*
+     * The shared shape, and it matters here more than anywhere.
+     *
+     * This handler used to select items and carriedTo only. batchMovements
+     * reads the charge off `charges`, which was therefore always undefined -
+     * so deleting a batch reversed the scrap it generated but silently left
+     * the metal it was CHARGED with out of stock. The books lost the charge
+     * of every deleted batch.
+     */
     const record = await prisma.productionRecord.findUnique({
       where: { id },
-      include: { items: true, carriedTo: { select: { batchNumber: true } } },
+      include: recordInclude,
     });
     if (!record) {
       return NextResponse.json({ error: "Batch not found" }, { status: 404 });
