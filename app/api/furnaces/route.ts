@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 import { canRead, canWrite } from "@/lib/permissions";
+import { furnaceCapacity } from "@/lib/production";
+import { formatWeight } from "@/lib/units";
 
 /**
  * GET - the furnace list.
@@ -63,6 +65,35 @@ const { searchParams } = new URL(request.url);
   }
 }
 
+/**
+ * Read the capacity field off a request body, in grams.
+ *
+ * Returns `{ value }` with null meaning "no capacity recorded" - which is what
+ * an empty box, a zero and an explicit null all mean. A furnace that holds
+ * nothing is not a furnace, so 0 can only be an unfilled field, and recording
+ * it as 0 rather than null would leave the checks unable to tell the two
+ * apart. `{ error }` comes back for anything that is not a number, so a typo
+ * is refused rather than silently storing NaN and disabling the limit.
+ *
+ * `undefined` is returned as `undefined`, so a PUT that does not mention
+ * capacity leaves whatever is on record alone.
+ */
+function parseCapacity(
+  raw: unknown
+): { value: number | null | undefined } | { error: string } {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null || raw === "") return { value: null };
+
+  const grams = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(grams)) {
+    return { error: "Furnace capacity must be a number" };
+  }
+  if (grams < 0) {
+    return { error: "Furnace capacity cannot be negative" };
+  }
+  return { value: grams > 0 ? grams : null };
+}
+
 // POST - Add a furnace (admin only)
 export async function POST(request: NextRequest) {
   try {
@@ -78,9 +109,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { name } = await request.json();
+    const { name, capacity } = await request.json();
     if (!name?.trim()) {
       return NextResponse.json({ error: "Furnace name is required" }, { status: 400 });
+    }
+
+    const parsedCapacity = parseCapacity(capacity);
+    if ("error" in parsedCapacity) {
+      return NextResponse.json({ error: parsedCapacity.error }, { status: 400 });
     }
 
     const existing = await prisma.furnace.findUnique({ where: { name: name.trim() } });
@@ -91,7 +127,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const furnace = await prisma.furnace.create({ data: { name: name.trim() } });
+    const furnace = await prisma.furnace.create({
+      data: {
+        name: name.trim(),
+        capacity: parsedCapacity.value ?? null,
+      },
+    });
     return NextResponse.json({ success: true, data: furnace }, { status: 201 });
   } catch (error) {
     console.error("Error creating furnace:", error);
@@ -114,9 +155,14 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const { id, name, isActive } = await request.json();
+    const { id, name, isActive, capacity } = await request.json();
     if (!id) {
       return NextResponse.json({ error: "Furnace ID is required" }, { status: 400 });
+    }
+
+    const parsedCapacity = parseCapacity(capacity);
+    if ("error" in parsedCapacity) {
+      return NextResponse.json({ error: parsedCapacity.error }, { status: 400 });
     }
 
     const furnace = await prisma.furnace.findUnique({ where: { id } });
@@ -147,10 +193,52 @@ export async function PUT(request: NextRequest) {
       data: {
         ...(name !== undefined ? { name: name.trim() } : {}),
         ...(isActive !== undefined ? { isActive } : {}),
+        ...(parsedCapacity.value !== undefined
+          ? { capacity: parsedCapacity.value }
+          : {}),
       },
     });
 
-    return NextResponse.json({ success: true, data: updated });
+    /*
+     * Setting a capacity for the first time is also the moment it becomes
+     * possible to see which batches never fitted. Those are reported, not
+     * refused: the figures are already on record and only the shop can say
+     * whether the capacity is wrong or the batch is. Refusing the update
+     * would leave the admin unable to enter the right capacity at all.
+     */
+    let warning: string | undefined;
+    const capacityNow = furnaceCapacity(updated);
+    if (capacityNow !== null) {
+      const tooBig = await prisma.productionRecord.findMany({
+        where: {
+          furnaceId: id,
+          OR: [
+            { metalRemaining: { gt: capacityNow } },
+            { aluminumUsed: { gt: capacityNow } },
+          ],
+        },
+        select: { batchNumber: true, metalRemaining: true },
+        orderBy: { date: "desc" },
+        take: 5,
+      });
+      if (tooBig.length > 0) {
+        warning =
+          `Saved. Note that ${tooBig.length === 5 ? "at least 5" : tooBig.length} ` +
+          `existing batch(es) on ${updated.name} record more metal than ` +
+          `${formatWeight(capacityNow)}: ` +
+          tooBig
+            .map(
+              (b) =>
+                `${b.batchNumber}${
+                  b.metalRemaining ? ` (${formatWeight(b.metalRemaining)} left)` : ""
+                }`
+            )
+            .join(", ") +
+          `. Those figures are worth checking.`;
+      }
+    }
+
+    return NextResponse.json({ success: true, data: updated, warning });
   } catch (error) {
     console.error("Error updating furnace:", error);
     return NextResponse.json({ error: "Failed to update furnace" }, { status: 500 });

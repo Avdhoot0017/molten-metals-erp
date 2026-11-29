@@ -1,0 +1,18 @@
+-- Furnace capacity: how much metal a bhatti can physically hold, in grams.
+--
+-- Added because a batch was recorded claiming 290.5 kg left in a furnace that
+-- had only been charged with 89.5 kg. Nothing in the system knew how big the
+-- furnace was, so there was no figure to check that against. With a capacity
+-- on record, a charge or a leftover larger than the furnace can be refused
+-- outright instead of being discovered months later in a stock reconciliation.
+--
+-- NULLABLE on purpose, and left NULL for every furnace that already exists.
+-- NULL means "nobody has told us how big this one is", which is the truth -
+-- a default of, say, 320 kg would be an invention, and a default of 0 would
+-- claim the furnace holds nothing. The checks skip a furnace with no capacity
+-- recorded, so existing furnaces and existing batches behave exactly as before
+-- until an admin fills the figure in from Settings.
+--
+-- Safe to replay: the column is only added when it is absent, and no existing
+-- row or column is read, written or dropped.
+ALTER TABLE "furnaces" ADD COLUMN IF NOT EXISTS "capacity" DOUBLE PRECISION;

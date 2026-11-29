@@ -3,6 +3,8 @@
  * form so a limit is stated once rather than enforced twice with two numbers.
  */
 
+import { formatWeight } from "./units";
+
 /**
  * How many unfinished batches one furnace may carry.
  *
@@ -263,4 +265,49 @@ export function chargeOf(record: {
  */
 export function suggestedHeel(charge: number, poured: number): number {
   return Math.max(0, charge - poured);
+}
+
+/**
+ * A furnace, as the capacity checks need to see it.
+ */
+export interface FurnaceCapacityRef {
+  name: string;
+  capacity?: number | null;
+}
+
+/**
+ * The usable capacity of a furnace in grams, or null when none is recorded.
+ *
+ * Treats a missing figure and a zero figure the same way - as "not told" -
+ * because a furnace that holds nothing is not a furnace, so 0 can only ever
+ * mean the box was left empty. Every caller keys off this, which is what
+ * keeps batches on an unmeasured furnace working exactly as they did before
+ * capacity existed.
+ */
+export function furnaceCapacity(furnace: FurnaceCapacityRef): number | null {
+  const capacity = furnace.capacity;
+  return typeof capacity === "number" && Number.isFinite(capacity) && capacity > 0
+    ? capacity
+    : null;
+}
+
+/**
+ * Why this weight will not fit in this furnace, or null when it fits.
+ *
+ * `what` names the quantity in the operator's language, so the message reads
+ * as a sentence about the shop rather than about the database.
+ */
+export function overCapacity(
+  furnace: FurnaceCapacityRef,
+  grams: number,
+  what: string
+): string | null {
+  const capacity = furnaceCapacity(furnace);
+  if (capacity === null) return null;
+  if (!Number.isFinite(grams) || grams <= capacity) return null;
+  return (
+    `${what} comes to ${formatWeight(grams)}, but ${furnace.name} only holds ` +
+    `${formatWeight(capacity)}. Check the weights, or correct the furnace ` +
+    `capacity in Settings.`
+  );
 }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
+import { recordInclude } from "@/lib/production-record";
 import { formatWeight } from "@/lib/units";
 import { canRead, canWrite, canAmendCompletedBatch } from "@/lib/permissions";
 import {
@@ -21,7 +22,7 @@ import { activeGrades, resolveGrade } from "@/lib/grades";
 import { ChargeRefused, parseChargeLines, type ChargeLine } from "@/lib/charge";
 import type { AluminumType } from "@/types";
 import { Prisma } from "@prisma/client";
-import { castingOutput, chargeOf, suggestedHeel } from "@/lib/production";
+import { castingOutput, chargeOf, suggestedHeel, overCapacity } from "@/lib/production";
 import {
   productionMoves,
   stageDelta,
@@ -127,34 +128,8 @@ async function processNamesFor(
   return new Map(types.map((t) => [t.id, t.name]));
 }
 
-const recordInclude = {
-  items: {
-    include: {
-      part: {
-        select: {
-          id: true,
-          name: true,
-          partCode: true,
-          weightPerPiece: true,
-          pouringWeight: true,
-        },
-      },
-    },
-  },
-  furnace: { select: { id: true, name: true } },
-  operator: { select: { id: true, name: true, employeeCode: true } },
-  user: { select: { name: true } },
-  // Where this heat's metal came from, and where its leftover went. Both ends
-  // are shown on the batch so a heel can be traced without another query.
-  carriedFrom: { select: { id: true, batchNumber: true } },
-  carriedTo: { select: { id: true, batchNumber: true } },
-  // What went in, line by line, and what the operator declared it came out as
-  charges: {
-    include: { grade: { select: { id: true, name: true, colorHex: true } } },
-    orderBy: [{ fromHeel: "asc" }, { form: "asc" }],
-  },
-  resultGrade: { select: { id: true, name: true, colorHex: true } },
-} satisfies Prisma.ProductionRecordInclude;
+// The record shape lives in lib/production-record.ts, shared with the list
+// endpoint so the two cannot drift apart again.
 
 // GET - One production record
 export async function GET(
@@ -234,11 +209,9 @@ export async function PATCH(
        * The charge lines come too: amending settles stock by comparing the
        * movements this batch used to be responsible for with the new ones.
        */
-      include: {
-        items: true,
-        carriedTo: { select: { batchNumber: true } },
-        charges: { include: { grade: { select: { name: true } } } },
-      },
+      // The shared shape, not a hand-written one: this handler having its own
+      // include is what let the list endpoint drift and lose the charge lines.
+      include: recordInclude,
     });
     if (!record) {
       return NextResponse.json({ error: "Batch not found" }, { status: 404 });
@@ -319,6 +292,21 @@ async function parseCharge(
       carriedInGrade: heelGrade,
       grades,
     });
+    /*
+     * The furnace is a physical box. Everything in the charge is in it at
+     * once - the fresh ingot, the re-melted scrap and the heel left by the
+     * previous heat - so the total is what has to fit, not the fresh metal
+     * alone. Skipped entirely for a furnace whose capacity nobody has
+     * recorded.
+     */
+    const tooMuch = overCapacity(
+      furnace,
+      charge.totalCharge,
+      "The metal charged into this heat"
+    );
+    if (tooMuch) {
+      return { error: NextResponse.json({ error: tooMuch }, { status: 400 }) };
+    }
     return { furnaceId, charge };
   } catch (err: unknown) {
     if (err instanceof ChargeRefused) {
@@ -483,13 +471,7 @@ function parseMelt(body: Record<string, unknown>) {
  */
 async function amendBatch(
   id: string,
-  record: Prisma.ProductionRecordGetPayload<{
-    include: {
-      items: true;
-      carriedTo: { select: { batchNumber: true } };
-      charges: { include: { grade: { select: { name: true } } } };
-    };
-  }>,
+  record: Prisma.ProductionRecordGetPayload<{ include: typeof recordInclude }>,
   body: Record<string, unknown>,
   userId: string
 ) {
@@ -505,11 +487,172 @@ async function amendBatch(
   });
   if ("error" in charge) return charge.error;
 
+  /*
+   * A correction may not leave the furnace holding more than went into it.
+   *
+   * This is the gap that produced the worst data this system has had. The
+   * leftover is not on this screen - it was set when the batch was closed -
+   * so a correction that lowers the charge used to sail past, leaving a batch
+   * that said 89.5 kg went in and 290.5 kg stayed behind. The next heat then
+   * melted a leftover that had never existed, and 250 kg of aluminium was
+   * invented out of a form submission.
+   *
+   * Refused rather than recalculated: only the shop knows whether the charge
+   * is wrong or the leftover is, and the leftover may already have been
+   * claimed by a later heat whose own figures would move with it.
+   */
+  /*
+   * The leftover is amendable here, which it was not before.
+   *
+   * It had to be left out while the only way to change it was the closing
+   * screen, and the result was that correcting a wrong leftover meant going
+   * into the database by hand. That is worse than letting an admin type it:
+   * a hand-written UPDATE moves no stock, writes no log line and checks
+   * nothing, which is how a 290.5 kg leftover ended up sitting on a batch
+   * charged with 89.5 kg.
+   *
+   * Omitting the field leaves whatever is on record alone, so the stage
+   * screens and older clients behave exactly as they did.
+   */
+  const heelGiven =
+    body.metalRemaining !== undefined &&
+    body.metalRemaining !== null &&
+    body.metalRemaining !== "";
+  const heelOnRecord = heelGiven
+    ? parseFloat(String(body.metalRemaining))
+    : record.metalRemaining ?? 0;
+
+  if (!Number.isFinite(heelOnRecord) || heelOnRecord < 0) {
+    return NextResponse.json(
+      { error: "Metal left in the furnace cannot be negative" },
+      { status: 400 }
+    );
+  }
+  /*
+   * Changing a leftover the next heat has already melted would rewrite that
+   * batch's charge behind its back - the same refusal the closing screen
+   * makes, for the same reason.
+   */
+  if (
+    heelGiven &&
+    record.carriedTo &&
+    record.metalRemaining !== null &&
+    Math.abs(heelOnRecord - record.metalRemaining) > 0.5
+  ) {
+    return NextResponse.json(
+      {
+        error: `Batch ${record.carriedTo.batchNumber} has already melted this leftover metal, so it cannot be changed here. Amend that batch first.`,
+      },
+      { status: 400 }
+    );
+  }
+
+  if (heelOnRecord > charge.charge.totalCharge) {
+    const claimed = record.carriedTo
+      ? ` Batch ${record.carriedTo.batchNumber} has already melted that leftover, so amend that batch first.`
+      : ` Correct the charge or the leftover so they agree.`;
+    return NextResponse.json(
+      {
+        error:
+          `${formatWeight(heelOnRecord)} is left in the furnace, but the charge ` +
+          `only puts ${formatWeight(charge.charge.totalCharge)} into it.${claimed}`,
+      },
+      { status: 400 }
+    );
+  }
+  if (record.furnace) {
+    const tooMuch = overCapacity(
+      record.furnace,
+      heelOnRecord,
+      "The metal left in the furnace"
+    );
+    if (tooMuch) {
+      return NextResponse.json({ error: tooMuch }, { status: 400 });
+    }
+  }
+
   const output = await parseOutput(body);
   if ("error" in output) return output.error;
 
   const melt = parseMelt(body);
   if ("error" in melt) return melt.error;
+
+  /*
+   * Who actually ran the heat.
+   *
+   * Amendable because the question a wrong-looking batch raises first is who
+   * was on the furnace, and a batch stamped with the wrong name answers it
+   * wrongly. Checked the same way the create route checks it - the employee
+   * has to exist, and has to still be active - rather than trusting an id
+   * from the browser. Omitting the field leaves whoever is on record alone;
+   * sending an empty string clears it, which is how "not recorded" is said.
+   */
+  /*
+   * When the heat ran.
+   *
+   * Editable because a batch written up days later is routinely stamped with
+   * the day it was typed, and the date is what every report groups by - a
+   * wrong one moves tonnage into the wrong month.
+   *
+   * Two refusals, both about the heel chain: a heat cannot be dated before
+   * the batch whose leftover it melted, nor after the batch that melted its
+   * own. Either would put the furnace's metal in two places at once.
+   */
+  let batchDate: Date | undefined;
+  if (body.date !== undefined && body.date !== null && body.date !== "") {
+    const parsed = new Date(String(body.date));
+    if (Number.isNaN(parsed.getTime())) {
+      return NextResponse.json({ error: "That date is not a date" }, { status: 400 });
+    }
+    // A year either side of now is generous for a write-up and still catches
+    // a mistyped year, which is the error that actually happens
+    const year = 365 * 24 * 60 * 60 * 1000;
+    if (parsed.getTime() > Date.now() + year || parsed.getTime() < Date.now() - 20 * year) {
+      return NextResponse.json(
+        { error: "That date is too far from today to be right - check the year" },
+        { status: 400 }
+      );
+    }
+    if (record.carriedFrom && parsed < record.carriedFrom.date) {
+      return NextResponse.json(
+        {
+          error: `This heat melted the leftover from ${record.carriedFrom.batchNumber}, which ran on ${record.carriedFrom.date.toLocaleString()}. It cannot be dated before that.`,
+        },
+        { status: 400 }
+      );
+    }
+    if (record.carriedTo && parsed > record.carriedTo.date) {
+      return NextResponse.json(
+        {
+          error: `${record.carriedTo.batchNumber} melted this heat's leftover and ran on ${record.carriedTo.date.toLocaleString()}. This heat cannot be dated after that.`,
+        },
+        { status: 400 }
+      );
+    }
+    batchDate = parsed;
+  }
+
+  let operatorId: string | null | undefined;
+  if (body.operatorId !== undefined) {
+    if (!body.operatorId) {
+      operatorId = null;
+    } else {
+      const found = await prisma.employee.findUnique({
+        where: { id: String(body.operatorId) },
+        select: { id: true, isActive: true, name: true },
+      });
+      if (!found) {
+        return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+      }
+      if (!found.isActive) {
+        return NextResponse.json(
+          { error: `${found.name} is no longer active` },
+          { status: 400 }
+        );
+      }
+      operatorId = found.id;
+    }
+  }
 
   const next = {
     ...charge.charge.legacy,
@@ -517,6 +660,7 @@ async function amendBatch(
     runnerRaiserScrap: output.runnerRaiserScrap,
     spillageScrap: output.spillageScrap,
     rejectedPartScrap: output.rejectedPartScrap,
+    metalRemaining: heelOnRecord,
     // The charge as lines, in the shape batchMovements reads
     charges: charge.charge.lines.map((line: ChargeLine) => ({
       form: line.form as string,
@@ -551,9 +695,17 @@ async function amendBatch(
     }
   }
 
-  // The heel counts towards what the furnace held, but a correction to this
-  // batch's own charge is what is being settled here
-  const meltInput = charge.charge.chargedFromStock;
+  /*
+   * Efficiency on the same basis the close path uses: the metal that was
+   * actually available to the castings, which is everything charged less what
+   * stayed behind in the furnace.
+   *
+   * It used to divide by the stock-charged metal alone, which reported 0% for
+   * any heat run entirely on the previous heat's leftover - a real and normal
+   * way to run a bhatti - and quietly disagreed with the figure the same
+   * batch got when it was closed.
+   */
+  const meltInput = charge.charge.totalCharge - heelOnRecord;
   const efficiency = meltInput > 0 ? (output.expectedOutput / meltInput) * 100 : 0;
 
 
@@ -576,6 +728,8 @@ async function amendBatch(
       data: {
         ...columns,
         ...(charge.furnaceId ? { furnaceId: charge.furnaceId } : {}),
+        ...(operatorId !== undefined ? { operatorId } : {}),
+        ...(batchDate ? { date: batchDate } : {}),
         charges: {
           create: charge.charge.lines.map((line: ChargeLine) => ({
             gradeId: line.grade.id,
@@ -747,6 +901,8 @@ async function completeBatch(
     spillageScrap: number;
     rejectedPartScrap: number;
     notes: string | null;
+    /** Null for a batch recorded before furnace tracking. */
+    furnace: { name: string; capacity: number | null } | null;
   },
   body: Record<string, unknown>,
   userId: string,
@@ -913,6 +1069,26 @@ async function completeBatch(
       },
       { status: 400 }
     );
+  }
+  /*
+   * A leftover bigger than the bhatti itself.
+   *
+   * The check above already refuses a leftover bigger than the charge, but it
+   * can only compare the batch against itself - and a charge that is later
+   * reduced leaves that comparison looking fine while the leftover stays
+   * enormous. The furnace's own size is the outside fact that does not move
+   * when the paperwork does, so it catches the figure the batch cannot.
+   * Nothing is checked for a furnace whose capacity nobody has recorded.
+   */
+  if (record.furnace) {
+    const tooMuch = overCapacity(
+      record.furnace,
+      heel,
+      "The metal left in the furnace"
+    );
+    if (tooMuch) {
+      return NextResponse.json({ error: tooMuch }, { status: 400 });
+    }
   }
   /*
    * The LEFTOVER is what this defends, not the casting count.

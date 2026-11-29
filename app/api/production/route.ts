@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { formatWeight } from "@/lib/units";
 import { getSession } from "@/lib/auth";
+import { recordInclude } from "@/lib/production-record";
 import { canRead, canWrite, canAmendCompletedBatch } from "@/lib/permissions";
 import { parsePagination, buildPaginationMeta } from "@/lib/pagination";
 import { materialType, gradeName, materialLabel } from "@/lib/ingot";
@@ -13,12 +14,7 @@ import {
   type ChargeLine,
 } from "@/lib/charge";
 import type { AluminumType } from "@/types";
-import {
-  MAX_OPEN_BATCHES_PER_FURNACE,
-  batchPrefix,
-  sequenceOf,
-  formatBatchNumber,
-} from "@/lib/production";
+import { MAX_OPEN_BATCHES_PER_FURNACE, batchPrefix, sequenceOf, formatBatchNumber, overCapacity } from "@/lib/production";
 import { Prisma } from "@prisma/client";
 
 /**
@@ -151,20 +147,7 @@ const { searchParams } = new URL(request.url);
       where,
       orderBy: { createdAt: "desc" },
       ...(paginated ? { skip, take } : {}),
-      include: {
-        items: {
-          include: {
-            part: {
-              select: { id: true, name: true, partCode: true, weightPerPiece: true },
-            },
-          },
-        },
-        furnace: { select: { id: true, name: true } },
-        operator: { select: { id: true, name: true, employeeCode: true } },
-        user: {
-          select: { name: true },
-        },
-      },
+      include: recordInclude,
     });
 
     if (!paginated) {
@@ -449,6 +432,21 @@ const body = await request.json();
         return NextResponse.json({ error: err.message }, { status: 400 });
       }
       throw err;
+    }
+
+    /*
+     * The furnace is a physical box, and everything in the charge is in it at
+     * once - fresh ingot, re-melted scrap and the heel carried over from the
+     * previous heat. The total is what has to fit. Skipped for a furnace whose
+     * capacity nobody has recorded yet.
+     */
+    const tooMuch = overCapacity(
+      furnace,
+      charge.totalCharge,
+      "The metal charged into this heat"
+    );
+    if (tooMuch) {
+      return NextResponse.json({ error: tooMuch }, { status: 400 });
     }
 
     /*

@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { USER_ROLES, USER_ROLE_LABELS, type UserRole } from "@/types";
 import { LoadingSpinner } from "@/components/ui/loading";
 import { gradeNameProblem, normaliseGradeName } from "@/lib/ingot";
+import { formatWeight, parseWeightInput, weightToInput } from "@/lib/units";
 
 type TabType =
   | "profile"
@@ -45,6 +46,12 @@ interface Furnace {
   id: string;
   name: string;
   isActive: boolean;
+  /**
+   * How much metal the bhatti holds, in grams, or null when nobody has
+   * recorded it. Shown as 0 so the box is obviously waiting to be filled in,
+   * and left out of every capacity check until it is.
+   */
+  capacity: number | null;
 }
 
 /**
@@ -131,8 +138,11 @@ export default function SettingsPage() {
   // deactivated rather than deleted because batches still reference it
   const [furnaceNotice, setFurnaceNotice] = React.useState<string | null>(null);
   const [newFurnaceName, setNewFurnaceName] = React.useState("");
+  // Capacity is typed in kg and stored in grams, like every other weight here
+  const [newFurnaceCapacity, setNewFurnaceCapacity] = React.useState("");
   const [editingFurnaceId, setEditingFurnaceId] = React.useState<string | null>(null);
   const [editingFurnaceName, setEditingFurnaceName] = React.useState("");
+  const [editingFurnaceCapacity, setEditingFurnaceCapacity] = React.useState("");
   const [furnaceBusy, setFurnaceBusy] = React.useState(false);
 
   // Fettling activity types - drive the employee assignment and daily sheet
@@ -1276,11 +1286,18 @@ export default function SettingsPage() {
       const res = await fetch("/api/furnaces", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newFurnaceName }),
+        body: JSON.stringify({
+          name: newFurnaceName,
+          // Empty stays empty: an unknown capacity must not become a limit
+          capacity: newFurnaceCapacity.trim()
+            ? parseWeightInput(newFurnaceCapacity)
+            : null,
+        }),
       });
       const result = await res.json();
       if (result.success) {
         setNewFurnaceName("");
+        setNewFurnaceCapacity("");
         await loadFurnaces();
       } else {
         setFurnaceError(result.error || "Failed to add furnace");
@@ -1294,10 +1311,11 @@ export default function SettingsPage() {
 
   const handleUpdateFurnace = async (
     id: string,
-    patch: { name?: string; isActive?: boolean }
+    patch: { name?: string; isActive?: boolean; capacity?: number | null }
   ) => {
     setFurnaceBusy(true);
     setFurnaceError(null);
+    setFurnaceNotice(null);
     try {
       const res = await fetch("/api/furnaces", {
         method: "PUT",
@@ -1307,6 +1325,9 @@ export default function SettingsPage() {
       const result = await res.json();
       if (result.success) {
         setEditingFurnaceId(null);
+        // Saving a capacity can reveal older batches that never fitted. That
+        // is worth saying out loud, but it is not a failure.
+        if (result.warning) setFurnaceNotice(result.warning);
         await loadFurnaces();
       } else {
         setFurnaceError(result.error || "Failed to update furnace");
@@ -1316,6 +1337,23 @@ export default function SettingsPage() {
     } finally {
       setFurnaceBusy(false);
     }
+  };
+
+  /**
+   * Save both halves of a furnace edit at once.
+   *
+   * Name and capacity are one row on screen, so they are one save: editing
+   * the name and having the capacity silently revert would be worse than not
+   * offering the field. An empty capacity box clears the figure back to "not
+   * recorded", which switches the limit off rather than setting it to zero.
+   */
+  const saveFurnaceEdit = async (id: string) => {
+    await handleUpdateFurnace(id, {
+      name: editingFurnaceName,
+      capacity: editingFurnaceCapacity.trim()
+        ? parseWeightInput(editingFurnaceCapacity)
+        : null,
+    });
   };
 
   const handleDeleteFurnace = async (id: string) => {
@@ -1697,6 +1735,9 @@ export default function SettingsPage() {
         </h3>
         <p className="text-sm text-[var(--muted-foreground)]">
           These appear in the furnace list when recording a production batch.
+          Capacity is how much metal the bhatti holds - once it is set, a batch
+          cannot be charged with more than that, and cannot claim to have left
+          more than that behind in the furnace.
         </p>
       </div>
 
@@ -1704,22 +1745,41 @@ export default function SettingsPage() {
       {furnaceNotice && <Banner tone="notice">{furnaceNotice}</Banner>}
 
       {/* Add */}
-      <div className="flex items-end gap-3">
-        <div className="flex-1">
-          <Input
-            label="New Furnace Name"
-            placeholder="e.g. Furnace 3"
-            value={newFurnaceName}
-            onChange={(e) => setNewFurnaceName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void handleAddFurnace();
-            }}
-          />
+      <div className="grid items-start gap-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_auto]">
+        <Input
+          label="New furnace name"
+          placeholder="e.g. Furnace 3"
+          value={newFurnaceName}
+          onChange={(e) => setNewFurnaceName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void handleAddFurnace();
+          }}
+        />
+        <Input
+          label="Capacity (kg, optional)"
+          type="number"
+          placeholder="e.g. 320"
+          helperText="Leave blank if you do not know it yet"
+          value={newFurnaceCapacity}
+          onChange={(e) => setNewFurnaceCapacity(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void handleAddFurnace();
+          }}
+        />
+        <div>
+          {/* An invisible label keeps the button level with the inputs */}
+          <span className="mb-1.5 block text-sm font-medium opacity-0" aria-hidden>
+            Add
+          </span>
+          <Button
+            onClick={handleAddFurnace}
+            disabled={furnaceBusy}
+            className="h-12 w-full md:w-auto md:px-6"
+          >
+            <Plus className="mr-2 h-4 w-4" />
+            Add Furnace
+          </Button>
         </div>
-        <Button onClick={handleAddFurnace} disabled={furnaceBusy}>
-          <Plus className="mr-2 h-4 w-4" />
-          Add Furnace
-        </Button>
       </div>
 
       {/* List */}
@@ -1743,18 +1803,44 @@ export default function SettingsPage() {
               </div>
 
               {editingFurnaceId === furnace.id ? (
-                <Input
-                  value={editingFurnaceName}
-                  onChange={(e) => setEditingFurnaceName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter")
-                      void handleUpdateFurnace(furnace.id, { name: editingFurnaceName });
-                    if (e.key === "Escape") setEditingFurnaceId(null);
-                  }}
-                  autoFocus
-                />
+                <div className="flex flex-1 flex-col gap-2 sm:flex-row">
+                  <Input
+                    className="flex-1"
+                    value={editingFurnaceName}
+                    onChange={(e) => setEditingFurnaceName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void saveFurnaceEdit(furnace.id);
+                      if (e.key === "Escape") setEditingFurnaceId(null);
+                    }}
+                    autoFocus
+                  />
+                  <Input
+                    className="sm:w-36"
+                    type="number"
+                    placeholder="Capacity kg"
+                    value={editingFurnaceCapacity}
+                    onChange={(e) => setEditingFurnaceCapacity(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void saveFurnaceEdit(furnace.id);
+                      if (e.key === "Escape") setEditingFurnaceId(null);
+                    }}
+                  />
+                </div>
               ) : (
-                <span className="flex-1 font-medium">{furnace.name}</span>
+                <div className="flex-1">
+                  <span className="font-medium">{furnace.name}</span>
+                  <span
+                    className={`ml-2 text-sm ${
+                      furnace.capacity
+                        ? "text-[var(--muted-foreground)]"
+                        : "text-[var(--warning,#b45309)]"
+                    }`}
+                  >
+                    {furnace.capacity
+                      ? `holds ${formatWeight(furnace.capacity)}`
+                      : "capacity not set - no limit is being checked"}
+                  </span>
+                </div>
               )}
 
               <Badge variant={furnace.isActive ? "success" : "default"}>
@@ -1767,11 +1853,9 @@ export default function SettingsPage() {
                     <Button
                       variant="ghost"
                       size="icon"
-                      title="Save name"
+                      title="Save name and capacity"
                       disabled={furnaceBusy}
-                      onClick={() =>
-                        handleUpdateFurnace(furnace.id, { name: editingFurnaceName })
-                      }
+                      onClick={() => saveFurnaceEdit(furnace.id)}
                     >
                       <Check className="h-4 w-4" />
                     </Button>
@@ -1789,10 +1873,13 @@ export default function SettingsPage() {
                     <Button
                       variant="ghost"
                       size="icon"
-                      title="Rename"
+                      title="Edit name and capacity"
                       onClick={() => {
                         setEditingFurnaceId(furnace.id);
                         setEditingFurnaceName(furnace.name);
+                        setEditingFurnaceCapacity(
+                          furnace.capacity ? weightToInput(furnace.capacity) : ""
+                        );
                       }}
                     >
                       <Edit2 className="h-4 w-4" />

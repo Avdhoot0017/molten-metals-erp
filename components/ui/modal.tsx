@@ -10,7 +10,7 @@ interface ModalProps {
   title?: string;
   description?: string;
   children: React.ReactNode;
-  size?: "sm" | "md" | "lg" | "xl" | "full";
+  size?: "sm" | "md" | "lg" | "xl" | "2xl" | "full";
 }
 
 const sizeClasses = {
@@ -18,6 +18,9 @@ const sizeClasses = {
   md: "max-w-lg",
   lg: "max-w-2xl",
   xl: "max-w-4xl",
+  // For a panel that is a form AND a report: wide enough that a row of
+  // pickers and a five-column table both sit on one line instead of wrapping.
+  "2xl": "max-w-5xl",
   full: "max-w-[90vw]",
 };
 
