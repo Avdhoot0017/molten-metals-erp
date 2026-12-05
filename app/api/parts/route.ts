@@ -458,20 +458,118 @@ export async function PUT(request: NextRequest) {
     }
 
     /*
-     * The route is replaced, not patched.
+     * The route is amended step by step, NOT wiped and recreated.
      *
-     * Deleting and recreating inside one transaction sidesteps the reordering
-     * problem entirely: moving a step from position 3 to 1 by updating rows
-     * would collide with the unique constraint halfway through, and every
-     * order of updates has some case where it does. Wiping first cannot.
+     * It used to delete every step and create them again, on the stated
+     * grounds that "route steps carry no history of their own". They carry
+     * something worse than history: PartStage.routeStepId cascades on delete,
+     * so wiping the route destroyed the queue balances with pieces standing
+     * in them. Every route edit - even one that only reordered it, or a save
+     * that resent the same route unchanged - silently emptied the shop floor
+     * for that part. The pieces disappeared from the live table while the
+     * piece ledger kept reporting their last balance forever, which is how a
+     * part came to show 38 on the floor with nothing visible at any station.
      *
-     * Route steps carry no history of their own - the piece movements do -
-     * so nothing is lost by recreating them.
+     * So: steps that stay keep their ids and their queues. Steps genuinely
+     * removed are refused while pieces stand on them, because moving somebody
+     * else's work-in-progress is a decision for the shop, not a side effect of
+     * editing a route.
+     *
+     * The reordering problem the old comment describes is real -
+     * (partId, sequence) is unique, so shuffling collides halfway through -
+     * and is solved by parking the survivors on negative sequences first.
+     * Nothing else can hold a negative, so the placeholders cannot collide.
      */
+    const existingSteps =
+      route !== undefined
+        ? await prisma.partRouteStep.findMany({
+            where: { partId: id },
+            select: {
+              id: true,
+              activityTypeId: true,
+              sequence: true,
+              activityType: { select: { name: true } },
+            },
+          })
+        : [];
+
+    if (route !== undefined) {
+      const wanted = new Set(routeCheck.steps.map((s) => s.activityTypeId));
+      const removed = existingSteps.filter((s) => !wanted.has(s.activityTypeId));
+
+      if (removed.length > 0) {
+        // Pieces standing at, or in repair from, a step about to go
+        const stranded = await prisma.partStage.findMany({
+          where: {
+            partId: id,
+            routeStepId: { in: removed.map((s) => s.id) },
+            quantity: { not: 0 },
+          },
+          select: { routeStepId: true, quantity: true, stageKey: true },
+        });
+        if (stranded.length > 0) {
+          const nameOf = new Map(removed.map((s) => [s.id, s.activityType.name]));
+          const where = stranded
+            .map(
+              (st) =>
+                `${st.quantity} at ${nameOf.get(st.routeStepId ?? "") ?? "a step"}${
+                  st.stageKey.startsWith("REWORK:") ? " (repair)" : ""
+                }`
+            )
+            .join(", ");
+          return NextResponse.json(
+            {
+              error: `This part still has pieces on steps you are removing - ${where}. Move or count them off those stations on the Shop Floor page first, then change the route.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
+    }
+
     const part = await prisma.$transaction(async (tx) => {
       if (route !== undefined) {
-        await tx.partRouteStep.deleteMany({ where: { partId: id } });
+        const wanted = new Set(routeCheck.steps.map((s) => s.activityTypeId));
+        const keep = existingSteps.filter((s) => wanted.has(s.activityTypeId));
+
+        // Only steps the new route does not contain. Their queues are empty -
+        // checked above - so cascading their stage rows loses nothing.
+        const removedIds = existingSteps
+          .filter((s) => !wanted.has(s.activityTypeId))
+          .map((s) => s.id);
+        if (removedIds.length > 0) {
+          await tx.partRouteStep.deleteMany({ where: { id: { in: removedIds } } });
+        }
+
+        // Park the survivors out of the way so the final sequences cannot
+        // collide with a sequence somebody else still holds
+        for (const [index, step] of keep.entries()) {
+          await tx.partRouteStep.update({
+            where: { id: step.id },
+            data: { sequence: -(index + 1) },
+          });
+        }
+
+        const byActivity = new Map(keep.map((s) => [s.activityTypeId, s.id]));
+        for (const step of routeCheck.steps) {
+          const existingId = byActivity.get(step.activityTypeId);
+          if (existingId) {
+            await tx.partRouteStep.update({
+              where: { id: existingId },
+              data: { sequence: step.sequence },
+            });
+          } else {
+            await tx.partRouteStep.create({
+              data: {
+                partId: id,
+                activityTypeId: step.activityTypeId,
+                sequence: step.sequence,
+              },
+            });
+          }
+        }
       }
+
       return tx.part.update({
         where: { id },
         data: {
@@ -481,9 +579,6 @@ export async function PUT(request: NextRequest) {
           ...weights.value,
           ...(alloyGrade !== undefined ? { alloyGrade: String(alloyGrade) } : {}),
           isActive: isActive ?? true,
-          ...(route !== undefined
-            ? { routeSteps: { create: routeCheck.steps } }
-            : {}),
         },
         include: routeInclude,
       });

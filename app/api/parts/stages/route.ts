@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
-import { getSession } from "@/lib/auth";
+import { getSession, isAdmin } from "@/lib/auth";
 import { canRead, canWrite } from "@/lib/permissions";
 import { stageColumns } from "@/lib/pieces";
 
@@ -131,17 +131,52 @@ export async function POST(request: NextRequest) {
     }
 
     const columns = stageColumns(stageKey);
-    // A station's queue has to be a real step of that part's route, or the
-    // pieces would be standing somewhere that does not exist
+    /*
+     * A station's queue has to be a real step of that part's route, with one
+     * exception: pieces stranded on a step that has since been removed.
+     *
+     * Those exist - the piece ledger still carries their last balance, and it
+     * counts towards the floor - but there is no station to count them AT any
+     * more. Refusing the count outright left them uncorrectable: the figure
+     * was wrong, visible, and nothing could touch it. So writing them OFF is
+     * allowed, and only that: a non-zero count would need a stage row holding
+     * a foreign key to a step that no longer exists.
+     */
+    let strandedWriteOff = false;
     if (columns.routeStepId) {
       const step = await prisma.partRouteStep.findFirst({
         where: { id: columns.routeStepId, partId },
       });
       if (!step) {
-        return NextResponse.json(
-          { error: "That station is not on this part's route" },
-          { status: 400 }
-        );
+        const everLogged = await prisma.partStageLog.findFirst({
+          where: { partId, stageKey },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { newQty: true },
+        });
+        if (!everLogged) {
+          return NextResponse.json(
+            { error: "That station is not on this part's route" },
+            { status: 400 }
+          );
+        }
+        if (!isAdmin(session)) {
+          return NextResponse.json(
+            {
+              error:
+                "These pieces are on a step that is no longer on the route. Only an admin can write them off.",
+            },
+            { status: 403 }
+          );
+        }
+        if (counted !== 0) {
+          return NextResponse.json(
+            {
+              error: `These pieces are on a step that no longer exists, so they cannot be counted onto it. Record 0 to write off the ${everLogged.newQty} standing there, or put that step back on the part's route first.`,
+            },
+            { status: 400 }
+          );
+        }
+        strandedWriteOff = true;
       }
     }
 
@@ -149,6 +184,43 @@ export async function POST(request: NextRequest) {
       const existing = await tx.partStage.findUnique({
         where: { partId_stageKey: { partId, stageKey } },
       });
+
+      /*
+       * Writing off stranded pieces is a log entry and nothing else.
+       *
+       * The stage row went when the route step did, so there is nothing to
+       * update and nothing that could be created - the foreign key points at
+       * a step that is gone. The closing zero in the ledger is the whole
+       * repair: the dated view rebuilds balances from the latest log row, so
+       * from here on it reads zero instead of resurrecting them forever.
+       */
+      if (strandedWriteOff) {
+        const last = await tx.partStageLog.findFirst({
+          where: { partId, stageKey },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { newQty: true },
+        });
+        const previousQty = existing?.quantity ?? last?.newQty ?? 0;
+        if (existing) {
+          await tx.partStage.delete({ where: { id: existing.id } });
+        }
+        await tx.partStageLog.create({
+          data: {
+            partId,
+            stageKey,
+            quantity: -previousQty,
+            previousQty,
+            newQty: 0,
+            reference: "STOCKTAKE",
+            notes:
+              (typeof notes === "string" && notes.trim()) ||
+              `Written off ${previousQty} stranded on a step removed from the route`,
+            createdBy: session.id,
+          },
+        });
+        return { partId, stageKey, quantity: 0, writtenOff: previousQty };
+      }
+
       const previousQty = existing?.quantity ?? 0;
 
       const stage = await tx.partStage.upsert({

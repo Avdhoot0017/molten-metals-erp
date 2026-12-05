@@ -211,6 +211,19 @@ export async function GET(request: NextRequest) {
       // The station holding the most - "where is this part stuck?"
       let bottleneck: { name: string; quantity: number } | null = null;
 
+      /*
+       * Pieces the flow view cannot place.
+       *
+       * A balance keyed to a step that is no longer on the route still counts
+       * towards the floor - the pieces were somewhere - but the diagram draws
+       * one node per CURRENT step, so it has nowhere to show them. That gap is
+       * how a part read "38 on the floor" with every station empty: the figure
+       * was right and the picture could not say where. Counted separately and
+       * returned, so the popup can show them instead of the two disagreeing.
+       */
+      let offRoute = 0;
+      const offRouteStages: Array<{ stageKey: string; quantity: number }> = [];
+
       for (const b of balances) {
         if (b.partId !== part.id || b.quantity === 0) continue;
         stages.push({ stageKey: b.stageKey, quantity: b.quantity });
@@ -221,6 +234,11 @@ export async function GET(request: NextRequest) {
         }
         if (kind === "REWORK") inRework += b.quantity;
         else inProcess += b.quantity;
+
+        if (routeStepId && !stepName.has(routeStepId)) {
+          offRoute += b.quantity;
+          offRouteStages.push({ stageKey: b.stageKey, quantity: b.quantity });
+        }
 
         const name = routeStepId ? stepName.get(routeStepId) : undefined;
         if (kind === "WAITING" && name && (!bottleneck || b.quantity > bottleneck.quantity)) {
@@ -261,6 +279,13 @@ export async function GET(request: NextRequest) {
         repaired: repairFor.get(part.id)?.saved ?? 0,
         counted,
         stages,
+        /**
+         * Of `onFloor`, how many are standing on a step that is no longer on
+         * the route - so the diagram cannot draw them. Zero for a healthy part.
+         */
+        offRoute,
+        /** Those balances, keyed, so they can be shown and counted off. */
+        offRouteStages,
       };
     });
 
