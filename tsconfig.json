@@ -30,5 +30,15 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules",
+    // Local scratch and demo scripts. They are checked into the repo for
+    // convenience but they are not part of the app, and the build type-checks
+    // everything it can see - so a stale one-off script could fail the
+    // production build and stop the ERP from starting. That happened: a demo
+    // seeder still calling a Prisma unique input that a migration had moved
+    // took prod down. Run them with tsx when they are needed.
+    "*.tmp.ts",
+    "*.tmp.mts"
+  ]
 }

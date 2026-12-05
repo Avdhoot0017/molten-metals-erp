@@ -50,8 +50,17 @@ async function main() {
     const label = date.toISOString().slice(0, 10);
 
     for (const [index, employee] of employees.entries()) {
-      const existing = await prisma.fettlingActivity.findUnique({
-        where: { employeeId_date: { employeeId: employee.id, date } },
+      /*
+       * Any entry for that employee on that day.
+       *
+       * findUnique on (employeeId, date) no longer exists: an employee may do
+       * several jobs in a day, so uniqueness is now
+       * (employeeId, date, activityTypeId). This seeder only wants to know
+       * whether the day has been written up at all before adding demo rows,
+       * so "any entry" is the right question and findFirst is how to ask it.
+       */
+      const existing = await prisma.fettlingActivity.findFirst({
+        where: { employeeId: employee.id, date },
       });
       if (existing) {
         skipped++;
