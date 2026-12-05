@@ -568,6 +568,56 @@ const { searchParams } = new URL(request.url);
     const employeeId = searchParams.get("employeeId");
     const activityTypeId = searchParams.get("activityTypeId");
 
+    /*
+     * One entry by id.
+     *
+     * The shop-floor page shows a piece movement and needs the entry behind
+     * it to offer a correction. It asks for that one entry rather than a
+     * day's worth and filtering in the browser.
+     */
+    const id = searchParams.get("id");
+    if (id) {
+      const one = await prisma.fettlingActivity.findUnique({
+        where: { id },
+        include: {
+          employee: { select: { id: true, name: true, employeeCode: true } },
+          activityType: { select: { id: true, name: true } },
+          items: {
+            include: {
+              part: {
+                select: {
+                  id: true,
+                  name: true,
+                  partCode: true,
+                  weightPerPiece: true,
+                  routeSteps: {
+                    orderBy: { sequence: "asc" },
+                    select: {
+                      id: true,
+                      sequence: true,
+                      activityTypeId: true,
+                      activityType: { select: { id: true, name: true } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          user: { select: { name: true } },
+        },
+      });
+      if (!one) {
+        return NextResponse.json({ error: "Entry not found" }, { status: 404 });
+      }
+      return NextResponse.json({
+        success: true,
+        data: one,
+        // Whether THIS person may correct it, so the browser does not offer a
+        // button the server will refuse
+        editable: canEditSheetForDate(session, one.date),
+      });
+    }
+
     const where: Prisma.FettlingActivityWhereInput = {};
 
     if (from || to) {
@@ -742,15 +792,23 @@ if (!canRecordFettlingActivity(session)) {
       );
     }
 
-    // One record per employee per day, so a second entry for the same day is a
-    // correction of the first rather than a new row
-    const clash = await prisma.fettlingActivity.findUnique({
-      where: { employeeId_date: { employeeId, date: workDate } },
+    /*
+     * One record per employee per day per ACTIVITY.
+     *
+     * A man may cut risers in the morning and fettle in the afternoon, and
+     * both counts belong to him - so a second entry for the same day is only
+     * a clash when it is the same job. This used to refuse any second entry,
+     * which meant the afternoon's work was either lost or typed over the
+     * morning's.
+     */
+    const clash = await prisma.fettlingActivity.findFirst({
+      where: { employeeId, date: workDate, activityTypeId: bodyActivityTypeId },
+      include: { activityType: { select: { name: true } } },
     });
     if (clash) {
       return NextResponse.json(
         {
-          error: `${employee.name} already has an entry for this day - open it and edit instead`,
+          error: `${employee.name} already has a ${clash.activityType.name} entry for this day - open it and edit instead`,
         },
         { status: 409 }
       );
@@ -864,7 +922,14 @@ if (!canRecordFettlingActivity(session)) {
     }
 
     const body = await request.json();
-    const { id, activityTypeId: putActivityTypeId, date, items, notes } = body;
+    const {
+      id,
+      activityTypeId: putActivityTypeId,
+      employeeId: putEmployeeId,
+      date,
+      items,
+      notes,
+    } = body;
 
     if (!id) {
       return NextResponse.json({ error: "Activity ID is required" }, { status: 400 });
@@ -885,6 +950,43 @@ if (!canRecordFettlingActivity(session)) {
       );
     }
 
+    /*
+     * Moving an entry to another employee.
+     *
+     * A sheet filled in at the end of a shift gets the wrong name on it often
+     * enough that the only fix was to delete the entry and retype it - which
+     * reverses every piece movement and books the scrap again, for what is
+     * really a change of label. The pieces and the scrap belong to the parts
+     * and the stations, not to whose name is on the row, so moving it touches
+     * neither.
+     *
+     * Checked the same way the create path checks it: the employee must exist
+     * and must still be active, rather than trusting an id from the browser.
+     */
+    let employeeId: string | undefined;
+    if (putEmployeeId !== undefined && putEmployeeId !== existing.employeeId) {
+      if (!putEmployeeId) {
+        return NextResponse.json(
+          { error: "An entry has to belong to an employee" },
+          { status: 400 }
+        );
+      }
+      const moveTo = await prisma.employee.findUnique({
+        where: { id: String(putEmployeeId) },
+        select: { id: true, name: true, isActive: true },
+      });
+      if (!moveTo) {
+        return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+      }
+      if (!moveTo.isActive) {
+        return NextResponse.json(
+          { error: `${moveTo.name} is no longer active` },
+          { status: 400 }
+        );
+      }
+      employeeId = moveTo.id;
+    }
+
     let workDate: Date | undefined;
     if (date !== undefined) {
       const parsedDate = parseDateOnly(String(date));
@@ -903,6 +1005,41 @@ if (!canRecordFettlingActivity(session)) {
     }
     if (workDate && !canEditSheetForDate(session, workDate)) {
       return NextResponse.json({ error: SHEET_LOCKED_MESSAGE }, { status: 403 });
+    }
+
+    /*
+     * Moving an entry onto a job the employee already did that day.
+     *
+     * One entry per employee per day per activity, so changing the process -
+     * or the date - can collide with one of their other entries. Without this
+     * the unique index raised a constraint error that surfaced as "Failed to
+     * update", which tells the admin nothing about what to do next.
+     */
+    if (
+      putActivityTypeId !== undefined ||
+      workDate !== undefined ||
+      employeeId !== undefined
+    ) {
+      const clash = await prisma.fettlingActivity.findFirst({
+        where: {
+          employeeId: employeeId ?? existing.employeeId,
+          date: workDate ?? existing.date,
+          activityTypeId: putActivityTypeId ?? existing.activityTypeId,
+          id: { not: id },
+        },
+        include: {
+          activityType: { select: { name: true } },
+          employee: { select: { name: true } },
+        },
+      });
+      if (clash) {
+        return NextResponse.json(
+          {
+            error: `${clash.employee.name} already has a separate ${clash.activityType.name} entry for that day. Merge the counts into one of them, or delete the other first.`,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     // The lines are replaced wholesale when they are sent. Patching them
@@ -931,6 +1068,7 @@ if (!canRecordFettlingActivity(session)) {
         where: { id },
         data: {
           ...(putActivityTypeId !== undefined ? { activityTypeId: putActivityTypeId } : {}),
+          ...(employeeId !== undefined ? { employeeId } : {}),
           ...(workDate !== undefined ? { date: workDate } : {}),
           ...(parsed?.ok
             ? {

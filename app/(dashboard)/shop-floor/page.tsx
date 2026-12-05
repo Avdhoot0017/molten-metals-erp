@@ -30,7 +30,9 @@ import {
 } from "@/lib/live-updates";
 import type { UserRole } from "@/types";
 import {
+  AlertTriangle,
   Flame,
+  Pencil,
   PackageCheck,
   Wrench,
   Factory,
@@ -78,6 +80,52 @@ interface ReportRow {
   repaired: number;
   counted: number;
   stages: Array<{ stageKey: string; quantity: number }>;
+  /**
+   * Of `onFloor`, how many stand on a step no longer on the route.
+   *
+   * The diagram draws one node per current step, so these have nowhere to
+   * appear - which is how a part read "38 on the floor" with every station
+   * empty. Shown as their own block rather than left to be inferred from a
+   * total that does not add up.
+   */
+  offRoute: number;
+  offRouteStages: Array<{ stageKey: string; quantity: number }>;
+}
+
+/**
+ * One part's whole life: asked for, made, sent out.
+ *
+ * Deliberately not date-filtered, unlike everything else on this page - the
+ * question it answers ("are we ahead or behind on this part") is a lifetime
+ * question, and a windowed figure cannot answer it.
+ */
+interface Lifetime {
+  partCode: string;
+  /** Null when the reader may not see customer orders. */
+  requested: {
+    quantity: number;
+    stillOpen: number;
+    lines: number;
+    customers: number;
+    lastPo: { poNumber: string; poDate: string } | null;
+  } | null;
+  manufactured: {
+    good: number;
+    poured: number;
+    rejected: number;
+    batches: number;
+    lastBatch: { batchNumber: string; date: string } | null;
+  };
+  sentOut: {
+    quantity: number;
+    dispatches: number;
+    lastDispatch: {
+      dispatchNumber: string;
+      dispatchDate: string;
+      company: string;
+    } | null;
+  };
+  stillToSend: number | null;
 }
 
 interface Totals {
@@ -100,6 +148,46 @@ interface HistoryRow {
   source: string;
   notes: string | null;
   by: string;
+  /** The raw kind, so bench work can be told apart without matching labels. */
+  reference: string;
+  referenceId: string | null;
+  /**
+   * The bench entry behind the movement, where there is one.
+   *
+   * This is what makes a wrong figure fixable from here. The trail used to
+   * name the manager who typed the entry but not the entry itself, so an
+   * admin who could see the number was wrong had no way back to the record
+   * that produced it.
+   */
+  entry: {
+    id: string;
+    date: string;
+    employeeId: string;
+    employeeName: string;
+    employeeCode: string;
+    activityTypeId: string;
+    activityTypeName: string;
+  } | null;
+}
+
+/** One part's line inside the entry being corrected. */
+interface FixLine {
+  partId: string;
+  partCode: string;
+  partName: string;
+  partsCompleted: string;
+  partsRejected: string;
+  rejectedWeight: string;
+  source: string | null;
+  /**
+   * Of the rejected pieces, how many went for repair rather than the melt.
+   *
+   * Editable because it is what "Sent for repair", "Repaired" and "Melted"
+   * are computed from - without it those three cards had no reachable field
+   * behind them at all.
+   */
+  reworkQty: string;
+  returnTo: string | null;
 }
 
 /** Today as YYYY-MM-DD in the browser's timezone. */
@@ -269,6 +357,47 @@ export default function ShopFloorPage() {
   const [countError, setCountError] = React.useState("");
   const [isSaving, setIsSaving] = React.useState(false);
 
+  /*
+   * Correcting the bench entry behind a movement.
+   *
+   * An admin reading a figure they know is wrong - the wrong process picked,
+   * a count typed twice - could see it here and had to go to another page to
+   * change it. The focused editor covers exactly the two things that go
+   * wrong: which job it was, and how many parts. Rework and return-step
+   * handling stays on the fettling page, which has the queue context it
+   * needs; this one would be guessing.
+   */
+  /*
+   * Setting every count for a part in one place.
+   *
+   * The KPI boxes are roll-ups over the chosen period, not stored figures -
+   * "Made" sums what production put in, "Melted" comes off the bench lines.
+   * An input on those would be thrown away by the next recalculation. What IS
+   * stored is the balance at each place, so the pencil leads here: one row per
+   * station, its repair pile, finished stock, and anything stranded off the
+   * route. Those are the numbers that add up to the ones on the cards.
+   */
+  const [countsOpen, setCountsOpen] = React.useState(false);
+  const [countDrafts, setCountDrafts] = React.useState<Record<string, string>>({});
+  const [countsBusy, setCountsBusy] = React.useState(false);
+  const [countsError, setCountsError] = React.useState("");
+  const [countsSaved, setCountsSaved] = React.useState(0);
+  /** Which "this is not a stored figure" note is open, if any. */
+  const [cardHelp, setCardHelp] = React.useState<"bench" | "batch" | null>(null);
+  const [lifetime, setLifetime] = React.useState<Lifetime | null>(null);
+  const [lifetimeLoading, setLifetimeLoading] = React.useState(false);
+
+  const [fixing, setFixing] = React.useState<HistoryRow["entry"]>(null);
+  const [fixActivityTypeId, setFixActivityTypeId] = React.useState("");
+  const [fixNotes, setFixNotes] = React.useState("");
+  const [fixLines, setFixLines] = React.useState<FixLine[]>([]);
+  const [fixError, setFixError] = React.useState("");
+  const [fixLoading, setFixLoading] = React.useState(false);
+  const [fixSaving, setFixSaving] = React.useState(false);
+  const [activityTypes, setActivityTypes] = React.useState<
+    Array<{ id: string; name: string }>
+  >([]);
+
   React.useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 300);
     return () => clearTimeout(timer);
@@ -333,7 +462,16 @@ export default function ShopFloorPage() {
    * count does - so it is only offered on the live view.
    */
   const viewingToday = !to || to >= todayISO();
-  const canCount = viewingToday && (role ? canWrite({ role }, "production") : false);
+  /*
+   * A count sets the CURRENT balance, so it only ever made sense on the live
+   * view - but an admin correcting a mess needs it whatever date is on
+   * screen, and the modal says plainly which balance is being set.
+   */
+  const isAdmin = role === "ADMIN";
+  const canCount =
+    (viewingToday || isAdmin) && (role ? canWrite({ role }, "production") : false);
+  /** Correcting somebody's bench entry is an admin's job, not a counter's. */
+  const canFix = isAdmin && (role ? canWrite({ role }, "fettling") : false);
 
   const historyRequest = useLatestRequest();
   const openRow = React.useCallback(
@@ -346,21 +484,39 @@ export default function ShopFloorPage() {
         setHistory([]);
         setHistoryLoading(true);
       }
+      /*
+       * The lifetime figures carry no dates, so they are fetched alongside
+       * rather than folded into the history request - the date filter must
+       * not reach them, and a stale set would answer a different question
+       * from the one the card claims to answer.
+       */
+      if (!options?.keepHistory) {
+        setLifetime(null);
+        setLifetimeLoading(true);
+      }
       try {
         const params = new URLSearchParams({ partId: row.id });
         if (from) params.set("from", from);
         if (to) params.set("to", to);
-        const res = await fetch(`/api/parts/stages/history?${params}`);
-        const data = await res.json();
+        const [histRes, lifeRes] = await Promise.all([
+          fetch(`/api/parts/stages/history?${params}`),
+          fetch(`/api/parts/stages/lifetime?partId=${row.id}`),
+        ]);
+        const data = await histRes.json();
+        const life = await lifeRes.json();
         if (!historyRequest.isLatest(ticket)) return;
         if (data.success) {
           setHistory(data.data);
           setHistoryTruncated(Boolean(data.truncated));
         }
+        if (life.success) setLifetime(life.data);
       } catch {
         // The flow still shows; only the trail below it is missing
       } finally {
-        if (historyRequest.isLatest(ticket)) setHistoryLoading(false);
+        if (historyRequest.isLatest(ticket)) {
+          setHistoryLoading(false);
+          setLifetimeLoading(false);
+        }
       }
     },
     [from, to, historyRequest]
@@ -404,6 +560,107 @@ export default function ShopFloorPage() {
   const quantityAt = (row: ReportRow, stageKey: string) =>
     row.stages.find((s) => s.stageKey === stageKey)?.quantity ?? 0;
 
+  /**
+   * Every place this part's pieces can be standing, in route order.
+   *
+   * Built from the part's own route plus whatever the ledger still holds, so
+   * a stranded pile on a removed step appears here too - it is a real balance
+   * and the only way to clear it is to be able to see it.
+   */
+  const countablePlaces = React.useMemo(() => {
+    if (!selected) return [] as Array<{ stageKey: string; label: string; current: number }>;
+    const places: Array<{ stageKey: string; label: string; current: number }> = [];
+    const at = (key: string) =>
+      selected.stages.find((st) => st.stageKey === key)?.quantity ?? 0;
+
+    for (const step of selected.routeSteps) {
+      places.push({
+        stageKey: `STEP:${step.id}`,
+        label: `${step.sequence}. ${step.activityType.name}`,
+        current: at(`STEP:${step.id}`),
+      });
+      places.push({
+        stageKey: `REWORK:${step.id}`,
+        label: `${step.sequence}. ${step.activityType.name} - repair pile`,
+        current: at(`REWORK:${step.id}`),
+      });
+    }
+    places.push({ stageKey: "READY", label: "Finished stock", current: at("READY") });
+    for (const off of selected.offRouteStages) {
+      places.push({
+        stageKey: off.stageKey,
+        label: off.stageKey.startsWith("REWORK:")
+          ? "Stranded repair pile (step removed from the route)"
+          : "Stranded at a step removed from the route",
+        current: off.quantity,
+      });
+    }
+    return places;
+  }, [selected]);
+
+  const openCounts = () => {
+    setCountsOpen(true);
+    setCountsError("");
+    setCountsSaved(0);
+    setCountDrafts(
+      Object.fromEntries(countablePlaces.map((p) => [p.stageKey, String(p.current)]))
+    );
+  };
+
+  /**
+   * Save only the places whose figure was actually changed.
+   *
+   * One request each, because each is its own stock-take with its own log
+   * line - a single bulk write would record "somebody changed six numbers"
+   * instead of six countable facts. Sequential, so a refusal halfway names
+   * the place it happened at and leaves the rest alone.
+   */
+  const saveCounts = async () => {
+    if (!selected) return;
+    setCountsBusy(true);
+    setCountsError("");
+    let saved = 0;
+    try {
+      for (const place of countablePlaces) {
+        const typed = countDrafts[place.stageKey] ?? "";
+        if (typed.trim() === "") continue;
+        const wanted = parseInt(typed, 10);
+        if (!Number.isInteger(wanted) || wanted < 0) {
+          setCountsError(`${place.label}: the count must be a whole number of 0 or more`);
+          return;
+        }
+        if (wanted === place.current) continue;
+        const res = await fetch("/api/parts/stages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            partId: selected.id,
+            stageKey: place.stageKey,
+            quantity: wanted,
+            notes: `Counted from the part's count sheet (was ${place.current})`,
+          }),
+        });
+        const data = await res.json();
+        if (!data.success) {
+          setCountsError(`${place.label}: ${data.error || "could not save that count"}`);
+          return;
+        }
+        saved += 1;
+      }
+      setCountsSaved(saved);
+      if (saved > 0) {
+        await refreshEverything();
+        announcePiecesChanged();
+      }
+      if (saved === 0) setCountsError("Nothing was changed");
+      else setCountsOpen(false);
+    } catch {
+      setCountsError("Could not save those counts");
+    } finally {
+      setCountsBusy(false);
+    }
+  };
+
   const openCount = (row: ReportRow, stageKey: string, place: string) => {
     const current = quantityAt(row, stageKey);
     setCounting({ partId: row.id, partCode: row.partCode, stageKey, place, current });
@@ -439,6 +696,150 @@ export default function ShopFloorPage() {
       setCountError("Could not save that count");
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  /**
+   * Load the bench entry behind a movement and open the correction editor.
+   *
+   * Read fresh rather than from the history row: the trail carries enough to
+   * label the entry, not enough to edit it, and somebody else may have
+   * changed it since this page loaded.
+   */
+  const openFix = async (entry: NonNullable<HistoryRow["entry"]>) => {
+    setFixing(entry);
+    setFixError("");
+    setFixLines([]);
+    setFixActivityTypeId(entry.activityTypeId);
+    setFixNotes("");
+    setFixLoading(true);
+    try {
+      const [entryRes, typesRes] = await Promise.all([
+        fetch(`/api/fettling?id=${entry.id}`),
+        activityTypes.length
+          ? Promise.resolve(null)
+          : fetch("/api/activity-types"),
+      ]);
+      const payload = await entryRes.json();
+      if (!payload.success) {
+        setFixError(payload.error || "Could not load that entry");
+        return;
+      }
+      if (!payload.editable) {
+        setFixError(
+          "This date is locked for your role, so this entry cannot be corrected here."
+        );
+      }
+      if (typesRes) {
+        const types = await typesRes.json();
+        if (types.success) setActivityTypes(types.data ?? []);
+      }
+      setFixActivityTypeId(payload.data.activityTypeId);
+      setFixNotes(payload.data.notes ?? "");
+      setFixLines(
+        payload.data.items.map(
+          (item: {
+            partId: string;
+            partsCompleted: number;
+            partsRejected: number;
+            rejectedWeight: number | null;
+            routeStepId: string | null;
+            reworkFromStepId: string | null;
+            reworkQty: number;
+            returnStepId: string | null;
+            part: { partCode: string; name: string };
+          }) => ({
+            partId: item.partId,
+            partCode: item.part.partCode,
+            partName: item.part.name,
+            partsCompleted: String(item.partsCompleted),
+            partsRejected: item.partsRejected ? String(item.partsRejected) : "",
+            rejectedWeight:
+              item.rejectedWeight === null ? "" : String(item.rejectedWeight / 1000),
+            /*
+             * Which queue the pieces came out of, passed back untouched.
+             * The API needs it to move the right pile, and this editor has no
+             * business re-deciding it - that is the bench's call, made on the
+             * fettling page where the queues are on screen.
+             */
+            source: item.reworkFromStepId
+              ? `REWORK:${item.reworkFromStepId}`
+              : item.routeStepId
+                ? `STEP:${item.routeStepId}`
+                : null,
+            reworkQty: item.reworkQty ? String(item.reworkQty) : "",
+            returnTo: item.returnStepId,
+          })
+        )
+      );
+    } catch {
+      setFixError("Could not load that entry");
+    } finally {
+      setFixLoading(false);
+    }
+  };
+
+  const saveFix = async () => {
+    if (!fixing) return;
+    if (fixLines.length === 0) {
+      setFixError("This entry has no parts on it - correct it on the fettling page");
+      return;
+    }
+    for (const line of fixLines) {
+      const done = parseInt(line.partsCompleted) || 0;
+      const rejected = parseInt(line.partsRejected) || 0;
+      if (done <= 0) {
+        setFixError(`Enter the parts done for ${line.partCode}`);
+        return;
+      }
+      if (rejected > done) {
+        setFixError(`Rejected cannot exceed parts done for ${line.partCode}`);
+        return;
+      }
+      const repair = parseInt(line.reworkQty) || 0;
+      if (repair > rejected) {
+        setFixError(
+          `More pieces sent for repair than were rejected for ${line.partCode}`
+        );
+        return;
+      }
+    }
+    setFixSaving(true);
+    setFixError("");
+    try {
+      const res = await fetch("/api/fettling", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: fixing.id,
+          activityTypeId: fixActivityTypeId,
+          notes: fixNotes,
+          items: fixLines.map((line) => ({
+            partId: line.partId,
+            partsCompleted: parseInt(line.partsCompleted) || 0,
+            partsRejected: parseInt(line.partsRejected) || 0,
+            rejectedWeight:
+              line.rejectedWeight.trim() === ""
+                ? null
+                : Math.round(parseFloat(line.rejectedWeight) * 1000),
+            source: line.source,
+            reworkQty: parseInt(line.reworkQty) || 0,
+            returnTo: line.returnTo,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setFixError(data.error || "Could not save that correction");
+        return;
+      }
+      setFixing(null);
+      await refreshEverything();
+      announcePiecesChanged();
+    } catch {
+      setFixError("Could not save that correction");
+    } finally {
+      setFixSaving(false);
     }
   };
 
@@ -789,6 +1190,157 @@ export default function ShopFloorPage() {
               )}
             </div>
 
+            {/*
+              * The part's whole life, before the diagram.
+              *
+              * Asked for, made, sent out - with what is still owed. This is
+              * the question the floor opens the popup with, and nothing on
+              * the page answered it: every other figure here is windowed by
+              * the date filter, so none of them can say whether the part is
+              * ahead or behind. Lifetime totals, no dates.
+              */}
+            {lifetimeLoading ? (
+              <div className="flex justify-center rounded-lg border border-[var(--border)] py-6">
+                <LoadingSpinner />
+              </div>
+            ) : (
+              lifetime && (
+                <div className="rounded-lg border border-[var(--border)] p-3">
+                  <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                    <h4 className="text-sm font-semibold text-[var(--foreground)]">
+                      All time
+                    </h4>
+                    <span className="text-xs text-[var(--muted-foreground)]">
+                      Every order, batch and dispatch - not affected by the
+                      dates above
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
+                    {/* Ordered. Absent entirely for a role that may not see
+                        customer orders - a zero would read as "none ordered". */}
+                    {lifetime.requested && (
+                      <>
+                        <div className="flex-1 rounded-lg bg-[var(--muted)] p-3">
+                          <p className="text-xl font-semibold text-[var(--foreground)]">
+                            {lifetime.requested.quantity.toLocaleString("en-IN")}
+                          </p>
+                          <p className="text-xs font-medium">Requested by customers</p>
+                          <p className="text-xs text-[var(--muted-foreground)]">
+                            {lifetime.requested.lines} PO line
+                            {lifetime.requested.lines === 1 ? "" : "s"}
+                            {lifetime.requested.customers > 1
+                              ? ` from ${lifetime.requested.customers} customers`
+                              : ""}
+                            {lifetime.requested.stillOpen > 0
+                              ? ` - ${lifetime.requested.stillOpen.toLocaleString("en-IN")} on open POs`
+                              : ""}
+                          </p>
+                          {lifetime.requested.lastPo && (
+                            <p className="mt-1 truncate text-xs text-[var(--muted-foreground)]">
+                              Latest {lifetime.requested.lastPo.poNumber} on{" "}
+                              {new Date(
+                                lifetime.requested.lastPo.poDate
+                              ).toLocaleDateString("en-IN", {
+                                day: "2-digit",
+                                month: "short",
+                                year: "2-digit",
+                              })}
+                            </p>
+                          )}
+                        </div>
+                        <ChevronRight className="hidden h-5 w-5 shrink-0 self-center text-[var(--muted-foreground)] sm:block" />
+                      </>
+                    )}
+
+                    <div className="flex-1 rounded-lg bg-[var(--muted)] p-3">
+                      <p className="text-xl font-semibold text-blue-700">
+                        {lifetime.manufactured.good.toLocaleString("en-IN")}
+                      </p>
+                      <p className="text-xs font-medium">Manufactured</p>
+                      <p className="text-xs text-[var(--muted-foreground)]">
+                        good castings from {lifetime.manufactured.batches} batch
+                        {lifetime.manufactured.batches === 1 ? "" : "es"}
+                        {lifetime.manufactured.rejected > 0
+                          ? ` - ${lifetime.manufactured.rejected.toLocaleString("en-IN")} rejected at the furnace`
+                          : ""}
+                      </p>
+                      {lifetime.manufactured.lastBatch && (
+                        <p className="mt-1 truncate text-xs text-[var(--muted-foreground)]">
+                          Latest {lifetime.manufactured.lastBatch.batchNumber} on{" "}
+                          {new Date(
+                            lifetime.manufactured.lastBatch.date
+                          ).toLocaleDateString("en-IN", {
+                            day: "2-digit",
+                            month: "short",
+                            year: "2-digit",
+                          })}
+                        </p>
+                      )}
+                    </div>
+                    <ChevronRight className="hidden h-5 w-5 shrink-0 self-center text-[var(--muted-foreground)] sm:block" />
+
+                    <div className="flex-1 rounded-lg bg-[var(--muted)] p-3">
+                      <p className="text-xl font-semibold text-green-700">
+                        {lifetime.sentOut.quantity.toLocaleString("en-IN")}
+                      </p>
+                      <p className="text-xs font-medium">Sent outward</p>
+                      <p className="text-xs text-[var(--muted-foreground)]">
+                        on {lifetime.sentOut.dispatches} dispatch
+                        {lifetime.sentOut.dispatches === 1 ? "" : "es"}
+                      </p>
+                      {lifetime.sentOut.lastDispatch && (
+                        <p className="mt-1 truncate text-xs text-[var(--muted-foreground)]">
+                          Latest {lifetime.sentOut.lastDispatch.dispatchNumber} to{" "}
+                          {lifetime.sentOut.lastDispatch.company} on{" "}
+                          {new Date(
+                            lifetime.sentOut.lastDispatch.dispatchDate
+                          ).toLocaleDateString("en-IN", {
+                            day: "2-digit",
+                            month: "short",
+                            year: "2-digit",
+                          })}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* What is still owed, which is the point of the row */}
+                    {lifetime.stillToSend !== null && (
+                      <div
+                        className={`flex-1 rounded-lg p-3 ${
+                          lifetime.stillToSend > 0
+                            ? "border border-amber-300 bg-amber-50"
+                            : "border border-green-300 bg-green-50"
+                        }`}
+                      >
+                        <p
+                          className={`text-xl font-semibold ${
+                            lifetime.stillToSend > 0
+                              ? "text-amber-800"
+                              : "text-green-700"
+                          }`}
+                        >
+                          {lifetime.stillToSend.toLocaleString("en-IN")}
+                        </p>
+                        <p className="text-xs font-medium">Still to send</p>
+                        <p className="text-xs text-[var(--muted-foreground)]">
+                          {lifetime.stillToSend > 0
+                            ? "ordered but not yet dispatched"
+                            : "everything ordered has gone out"}
+                        </p>
+                        {lifetime.stillToSend > 0 && (
+                          <p className="mt-1 text-xs text-[var(--muted-foreground)]">
+                            {selected.ready.toLocaleString("en-IN")} in finished
+                            stock, {selected.onFloor.toLocaleString("en-IN")} on
+                            the floor
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            )}
+
             {selected.routeSteps.length === 0 ? (
               <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
                 This part has no route, so its castings go straight to finished
@@ -828,54 +1380,158 @@ export default function ShopFloorPage() {
               </div>
             )}
 
+            {/*
+              * Pieces the diagram cannot place.
+              *
+              * They are on a step that is no longer on this part's route, so
+              * there is no node to draw them at - but they ARE in the floor
+              * total, which is how that total came to disagree with every
+              * station reading zero. Shown with the figure, the reason and a
+              * way to clear it, rather than left as an unexplained gap.
+              */}
+            {selected.offRoute > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 p-3">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-amber-900">
+                      {selected.offRoute} piece
+                      {selected.offRoute === 1 ? "" : "s"} on a step that is no
+                      longer on this part&apos;s route
+                    </p>
+                    <p className="mt-0.5 text-xs text-amber-800">
+                      They count towards the {selected.onFloor} on the floor but
+                      have no station to appear at, because the step was taken
+                      off the route while they were standing on it. Count them
+                      to zero if they are not really there, or put that step
+                      back on the route to see them in the flow.
+                    </p>
+                    <div className="mt-2 space-y-1">
+                      {selected.offRouteStages.map((st) => (
+                        <div
+                          key={st.stageKey}
+                          className="flex items-center justify-between gap-3 rounded border border-amber-200 bg-[var(--card)] px-2 py-1.5"
+                        >
+                          <span className="min-w-0 truncate font-mono text-xs text-[var(--muted-foreground)]">
+                            {st.stageKey.startsWith("REWORK:")
+                              ? "repair pile from a removed step"
+                              : "a removed step"}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-2">
+                            <span className="text-sm font-semibold">
+                              {st.quantity}
+                            </span>
+                            {canCount && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  openCount(
+                                    selected,
+                                    st.stageKey,
+                                    "a step no longer on the route"
+                                  )
+                                }
+                              >
+                                Count
+                              </Button>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* The picture in numbers, between the diagram and the list of
                 every movement. Six short cards answer what the floor actually
                 asks - how many did we make, how many are done, how many went
                 wrong, and did we save any - without reading a trail of
                 entries to work it out. */}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {[
-                {
-                  label: "Made",
-                  value: selected.castIn ?? 0,
-                  hint: "put into the shop",
-                  tone: "text-[var(--foreground)]",
-                },
-                {
-                  label: "Finished",
-                  value: selected.finished ?? 0,
-                  hint: "all steps done",
-                  tone: "text-green-700",
-                },
-                {
-                  label: "Still working",
-                  value: selected.inProcess ?? 0,
-                  hint: "at a station now",
-                  tone: "text-blue-700",
-                },
-                {
-                  label: "Sent for repair",
-                  value: selected.sentToRepair ?? 0,
-                  hint: "saved from the melt",
-                  tone: "text-amber-700",
-                },
-                {
-                  label: "Repaired",
-                  value: selected.repaired ?? 0,
-                  hint: "back in the line",
-                  tone: "text-amber-700",
-                },
-                {
-                  label: "Melted",
-                  value: selected.melted ?? 0,
-                  hint: "back to the furnace",
-                  tone: "text-[var(--error)]",
-                },
-              ].map((card) => (
+              {/*
+                * Each card carries where its figure comes from, and the pencil
+                * goes there.
+                *
+                * None of these six is a stored number - they are roll-ups over
+                * the chosen dates. A box you could type into would be thrown
+                * away by the next recalculation, so instead the pencil opens
+                * the thing that really decides the figure: the count sheet for
+                * the balances, the bench entry for the bench figures, the
+                * batch for what was cast.
+                */}
+              {(
+                [
+                  {
+                    label: "Made",
+                    value: selected.castIn ?? 0,
+                    hint: "put into the shop",
+                    tone: "text-[var(--foreground)]",
+                    edit: "batch" as const,
+                  },
+                  {
+                    label: "Finished",
+                    value: selected.finished ?? 0,
+                    hint: "all steps done",
+                    tone: "text-green-700",
+                    edit: "counts" as const,
+                  },
+                  {
+                    label: "Still working",
+                    value: selected.inProcess ?? 0,
+                    hint: "at a station now",
+                    tone: "text-blue-700",
+                    edit: "counts" as const,
+                  },
+                  {
+                    label: "Sent for repair",
+                    value: selected.sentToRepair ?? 0,
+                    hint: "saved from the melt",
+                    tone: "text-amber-700",
+                    edit: "bench" as const,
+                  },
+                  {
+                    label: "Repaired",
+                    value: selected.repaired ?? 0,
+                    hint: "back in the line",
+                    tone: "text-amber-700",
+                    edit: "bench" as const,
+                  },
+                  {
+                    label: "Melted",
+                    value: selected.melted ?? 0,
+                    hint: "back to the furnace",
+                    tone: "text-[var(--error)]",
+                    edit: "bench" as const,
+                  },
+                ] as const
+              ).map((card) => (
                 <div
                   key={card.label}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--muted)] p-3"
+                  className="relative rounded-lg border border-[var(--border)] bg-[var(--muted)] p-3"
                 >
+                  {canFix && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="absolute right-1 top-1 h-7 w-7"
+                      title={
+                        card.edit === "counts"
+                          ? "Set the counts this adds up from"
+                          : card.edit === "bench"
+                            ? "This comes from bench entries - correct one in the movement trail below"
+                            : "This comes from production batches - correct the batch on the Production page"
+                      }
+                      onClick={() => {
+                        if (card.edit === "counts") openCounts();
+                        else setCardHelp(card.edit);
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+                    </Button>
+                  )}
                   <p className={`text-xl font-semibold ${card.tone}`}>
                     {card.value.toLocaleString("en-IN")}
                   </p>
@@ -923,6 +1579,11 @@ export default function ShopFloorPage() {
                         <th className="px-3 py-2 text-left text-xs font-semibold">Balance</th>
                         <th className="px-3 py-2 text-left text-xs font-semibold">Why</th>
                         <th className="px-3 py-2 text-left text-xs font-semibold">By</th>
+                        {canFix && (
+                          <th className="px-3 py-2 text-left text-xs font-semibold">
+                            Fix
+                          </th>
+                        )}
                       </tr>
                     </thead>
                     <tbody>
@@ -957,6 +1618,33 @@ export default function ShopFloorPage() {
                             )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 text-xs text-[var(--muted-foreground)]">{h.by}</td>
+                          {canFix && (
+                            <td className="whitespace-nowrap px-3 py-2 text-xs">
+                              {/* Only bench work can be corrected here. A cast
+                                  is corrected on the batch and a count by
+                                  counting again, so offering Edit on those
+                                  would be a button that leads nowhere. */}
+                              {h.entry ? (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  title={`Correct ${h.entry.employeeName}'s entry`}
+                                  onClick={() => void openFix(h.entry!)}
+                                >
+                                  <Pencil className="mr-1 h-3.5 w-3.5" />
+                                  Edit
+                                </Button>
+                              ) : (
+                                <span className="text-[var(--muted-foreground)]">
+                                  {h.reference === "PRODUCTION"
+                                    ? "on the batch"
+                                    : h.reference === "STOCKTAKE"
+                                      ? "count again"
+                                      : "-"}
+                                </span>
+                              )}
+                            </td>
+                          )}
                         </tr>
                       ))}
                     </tbody>
@@ -979,6 +1667,329 @@ export default function ShopFloorPage() {
       </Modal>
 
       {/* Stock-take */}
+      {/*
+        * The count sheet: every place this part's pieces can stand, in route
+        * order, each settable. This is what the balance cards add up from, so
+        * it is where their pencil leads.
+        */}
+      <Modal
+        isOpen={countsOpen}
+        onClose={() => setCountsOpen(false)}
+        title="Set the counts"
+        size="lg"
+      >
+        {selected && (
+          <div className="space-y-4">
+            <p className="text-sm text-[var(--muted-foreground)]">
+              Pieces of{" "}
+              <span className="font-medium text-[var(--foreground)]">
+                {selected.partCode}
+              </span>{" "}
+              physically at each place. Each figure you change is recorded as a
+              count in the history, never as work somebody did.
+            </p>
+
+            {!viewingToday && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  You are viewing an earlier date. These set the balance as it
+                  stands <strong>now</strong>, not as it stood then.
+                </span>
+              </div>
+            )}
+
+            {countsError && (
+              <div className="flex items-start gap-2 rounded-lg border border-[var(--error)]/30 bg-red-50 p-3 text-sm text-[var(--error)]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{countsError}</span>
+              </div>
+            )}
+
+            <div className="overflow-hidden rounded-lg border border-[var(--border)]">
+              <table className="w-full text-sm">
+                <thead className="bg-[var(--muted)] text-left text-xs uppercase tracking-wide text-[var(--muted-foreground)]">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Place</th>
+                    <th className="px-3 py-2 text-right font-medium">System says</th>
+                    <th className="px-3 py-2 text-right font-medium">Counted</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {countablePlaces.map((place) => {
+                    const typed = countDrafts[place.stageKey] ?? "";
+                    const changed =
+                      typed.trim() !== "" && parseInt(typed, 10) !== place.current;
+                    return (
+                      <tr
+                        key={place.stageKey}
+                        className="border-t border-[var(--border)]"
+                      >
+                        <td className="px-3 py-2">{place.label}</td>
+                        <td className="px-3 py-2 text-right text-[var(--muted-foreground)]">
+                          {place.current}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <Input
+                            type="number"
+                            min="0"
+                            className={`ml-auto h-9 w-24 text-right ${
+                              changed ? "border-[var(--primary)]" : ""
+                            }`}
+                            value={typed}
+                            onChange={(e) =>
+                              setCountDrafts((d) => ({
+                                ...d,
+                                [place.stageKey]: e.target.value,
+                              }))
+                            }
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <p className="text-xs text-[var(--muted-foreground)]">
+              Only the figures you change are saved. A stranded pile can only be
+              set to 0 - the step it was standing on is no longer on the route,
+              so there is nowhere to count pieces back onto.
+            </p>
+          </div>
+        )}
+        <ModalFooter>
+          <Button variant="secondary" onClick={() => setCountsOpen(false)}>
+            Cancel
+          </Button>
+          <Button onClick={saveCounts} isLoading={countsBusy}>
+            Save counts
+          </Button>
+        </ModalFooter>
+      </Modal>
+
+      {/*
+        * Why a card has no box to type in.
+        *
+        * Said once, plainly, with the place to go instead - rather than a
+        * disabled input that invites the question again tomorrow.
+        */}
+      <Modal
+        isOpen={cardHelp !== null}
+        onClose={() => setCardHelp(null)}
+        title="This figure is worked out, not stored"
+        size="sm"
+      >
+        <div className="space-y-3 text-sm">
+          {cardHelp === "bench" && (
+            <>
+              <p>
+                Sent for repair, Repaired and Melted all come from the bench
+                entries for this part in the dates you are viewing - they are
+                the rejected and repair figures on those entries, added up.
+              </p>
+              <p className="text-[var(--muted-foreground)]">
+                To change one, find the <strong>Bench work</strong> row in the
+                movement trail below and press <strong>Edit</strong>. Correct
+                the parts done, rejected and sent for repair there, and these
+                cards follow.
+              </p>
+            </>
+          )}
+          {cardHelp === "batch" && (
+            <>
+              <p>
+                Made counts the castings production put into the route in the
+                dates you are viewing. It comes from the production batches
+                themselves.
+              </p>
+              <p className="text-[var(--muted-foreground)]">
+                To change it, open the batch on the <strong>Production</strong>{" "}
+                page and correct its part counts. The pieces it put on the floor
+                move with it.
+              </p>
+            </>
+          )}
+        </div>
+        <ModalFooter>
+          <Button variant="secondary" onClick={() => setCardHelp(null)}>
+            Close
+          </Button>
+        </ModalFooter>
+      </Modal>
+
+      {/*
+        * Correcting the bench entry behind a movement.
+        *
+        * Two things go wrong in practice: the wrong job gets picked, and a
+        * count is typed short or twice. Both are here. Everything else about
+        * the entry - which queue the pieces came from, what goes back for
+        * repair - is passed through untouched, because deciding it needs the
+        * queues on screen and that is the fettling page's job.
+        */}
+      <Modal
+        isOpen={fixing !== null}
+        onClose={() => setFixing(null)}
+        title="Correct this entry"
+        size="lg"
+      >
+        {fixing && (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-[var(--muted)] p-3 text-sm">
+              <span className="font-medium">{fixing.employeeName}</span>
+              <span className="text-[var(--muted-foreground)]">
+                {" "}
+                ({fixing.employeeCode}) &middot;{" "}
+                {new Date(fixing.date).toLocaleDateString("en-IN", {
+                  day: "2-digit",
+                  month: "short",
+                  year: "numeric",
+                })}
+              </span>
+            </div>
+
+            {fixError && (
+              <div className="flex items-start gap-2 rounded-lg border border-[var(--error)]/30 bg-red-50 p-3 text-sm text-[var(--error)]">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{fixError}</span>
+              </div>
+            )}
+
+            {fixLoading ? (
+              <div className="flex justify-center py-8">
+                <LoadingSpinner />
+              </div>
+            ) : (
+              <>
+                <Select
+                  label="Process"
+                  helperText="The job this work was actually done on"
+                  value={fixActivityTypeId}
+                  onChange={(value) => setFixActivityTypeId(value)}
+                  options={activityTypes.map((t) => ({
+                    value: t.id,
+                    label: t.name,
+                  }))}
+                  className="h-12"
+                />
+
+                <div className="overflow-hidden rounded-lg border border-[var(--border)]">
+                  <table className="w-full text-sm">
+                    <thead className="bg-[var(--muted)] text-left text-xs uppercase tracking-wide text-[var(--muted-foreground)]">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">Part</th>
+                        <th className="px-3 py-2 text-right font-medium">Done</th>
+                        <th className="px-3 py-2 text-right font-medium">Rejected</th>
+                        <th className="px-3 py-2 text-right font-medium">
+                          For repair
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {fixLines.map((line, index) => {
+                        const setLine = (patch: Partial<FixLine>) => {
+                          const next = [...fixLines];
+                          next[index] = { ...line, ...patch };
+                          setFixLines(next);
+                        };
+                        return (
+                          <tr
+                            key={line.partId}
+                            className="border-t border-[var(--border)]"
+                          >
+                            <td className="px-3 py-2">
+                              <span className="rounded bg-[var(--muted)] px-1.5 py-0.5 font-mono text-xs">
+                                {line.partCode}
+                              </span>
+                              <span className="ml-2 text-[var(--muted-foreground)]">
+                                {line.partName}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <Input
+                                type="number"
+                                min="0"
+                                className="ml-auto h-9 w-20 text-right"
+                                value={line.partsCompleted}
+                                onChange={(e) =>
+                                  setLine({ partsCompleted: e.target.value })
+                                }
+                              />
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <Input
+                                type="number"
+                                min="0"
+                                className="ml-auto h-9 w-20 text-right"
+                                value={line.partsRejected}
+                                onChange={(e) =>
+                                  setLine({ partsRejected: e.target.value })
+                                }
+                              />
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              {/* Of the rejected, how many were saved for the
+                                  repair bench. The rest go to the melt, which
+                                  is what the Melted card counts. */}
+                              <Input
+                                type="number"
+                                min="0"
+                                className="ml-auto h-9 w-20 text-right"
+                                value={line.reworkQty}
+                                onChange={(e) =>
+                                  setLine({ reworkQty: e.target.value })
+                                }
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {fixLines.length === 0 && (
+                        <tr>
+                          <td
+                            colSpan={4}
+                            className="px-3 py-4 text-center text-[var(--muted-foreground)]"
+                          >
+                            This entry has no parts on it.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <Input
+                  label="Why (optional)"
+                  placeholder="Wrong process picked, count entered twice..."
+                  value={fixNotes}
+                  onChange={(e) => setFixNotes(e.target.value)}
+                  className="h-12"
+                />
+
+                <p className="text-xs text-[var(--muted-foreground)]">
+                  Saving moves the pieces to match the new figures and books any
+                  change in rejected scrap. To add or remove a part, or to change
+                  what goes back for repair, use the Fettling page.
+                </p>
+              </>
+            )}
+          </div>
+        )}
+        <ModalFooter>
+          <Button variant="secondary" onClick={() => setFixing(null)}>
+            Cancel
+          </Button>
+          <Button
+            onClick={saveFix}
+            isLoading={fixSaving}
+            disabled={fixLoading || fixLines.length === 0}
+          >
+            Save correction
+          </Button>
+        </ModalFooter>
+      </Modal>
+
       <Modal
         isOpen={counting !== null}
         onClose={() => setCounting(null)}
@@ -994,6 +2005,22 @@ export default function ShopFloorPage() {
               <span className="font-medium text-[var(--foreground)]">{counting.place}</span>.
               The system currently says {counting.current}.
             </p>
+            {/* Admins can count while looking at any date, so the modal has
+                to say which balance is being set - not the one on screen. */}
+            {!viewingToday && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  You are viewing up to{" "}
+                  {new Date(to).toLocaleDateString("en-IN", {
+                    day: "2-digit",
+                    month: "short",
+                  })}
+                  . This sets the balance as it stands <strong>now</strong>, not
+                  as it stood then.
+                </span>
+              </div>
+            )}
             {countError && (
               <div className="rounded-lg border border-[var(--error)]/30 bg-red-50 p-2 text-sm text-[var(--error)]">
                 {countError}

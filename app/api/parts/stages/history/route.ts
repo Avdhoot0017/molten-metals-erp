@@ -99,6 +99,35 @@ export async function GET(request: NextRequest) {
     });
     const userName = new Map(users.map((u) => [u.id, u.name]));
 
+    /*
+     * Who did the bench work behind each movement.
+     *
+     * The trail named the manager who typed the entry and the place the
+     * pieces moved to, but not the entry itself - so an admin looking at a
+     * figure they believed was wrong had no way back to the record that
+     * produced it. The id is what the shop-floor page needs to offer a
+     * correction; the employee, day and job are what it needs to label one.
+     */
+    const fettlingIds = [
+      ...new Set(
+        logs
+          .filter((l) => l.reference === "FETTLING" && l.referenceId)
+          .map((l) => l.referenceId as string)
+      ),
+    ];
+    const fettlingEntries = fettlingIds.length
+      ? await prisma.fettlingActivity.findMany({
+          where: { id: { in: fettlingIds } },
+          select: {
+            id: true,
+            date: true,
+            employee: { select: { id: true, name: true, employeeCode: true } },
+            activityType: { select: { id: true, name: true } },
+          },
+        })
+      : [];
+    const fettlingById = new Map(fettlingEntries.map((e) => [e.id, e]));
+
     return NextResponse.json({
       success: true,
       data: logs.map((log) => ({
@@ -112,6 +141,30 @@ export async function GET(request: NextRequest) {
         source: REFERENCE_LABELS[log.reference] ?? log.reference,
         notes: log.notes,
         by: userName.get(log.createdBy) ?? "Unknown",
+        /*
+         * What caused it, as something that can be acted on rather than only
+         * read. `reference` is the raw kind and `referenceId` the record, so
+         * a caller can tell a bench entry from a cast or a count without
+         * matching on the display label.
+         */
+        reference: log.reference,
+        referenceId: log.referenceId,
+        /** For bench work, the entry behind it - enough to label and open. */
+        entry: log.referenceId
+          ? (() => {
+              const found = fettlingById.get(log.referenceId);
+              if (!found) return null;
+              return {
+                id: found.id,
+                date: found.date,
+                employeeId: found.employee.id,
+                employeeName: found.employee.name,
+                employeeCode: found.employee.employeeCode,
+                activityTypeId: found.activityType.id,
+                activityTypeName: found.activityType.name,
+              };
+            })()
+          : null,
       })),
       truncated: logs.length === 300,
     });

@@ -62,35 +62,68 @@ const { searchParams } = new URL(request.url);
       }),
     ]);
 
-    const byEmployee = new Map(activities.map((a) => [a.employeeId, a]));
+    /*
+     * Several entries per employee, not one.
+     *
+     * A man may cut risers in the morning and fettle in the afternoon. This
+     * used to be a Map keyed by employee id, which silently kept whichever
+     * entry happened to come last and dropped the rest - so the moment the
+     * database allowed a second job, the sheet would have hidden it.
+     */
+    const byEmployee = new Map<string, typeof activities>();
+    for (const activity of activities) {
+      const list = byEmployee.get(activity.employeeId) ?? [];
+      list.push(activity);
+      byEmployee.set(activity.employeeId, list);
+    }
 
     const rows = employees.map((employee) => {
-      const entry = byEmployee.get(employee.id);
+      const entries = (byEmployee.get(employee.id) ?? [])
+        // Oldest first, so the morning's job reads above the afternoon's
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+
+      const completed = entries.reduce((sum, e) => sum + e.partsCompleted, 0);
+      const rejected = entries.reduce((sum, e) => sum + e.partsRejected, 0);
+
       return {
         employeeId: employee.id,
         employeeCode: employee.employeeCode,
         name: employee.name,
+        // The job this employee is normally assigned to, which is what a new
+        // entry starts on
         activityTypeId: employee.activityTypeId,
         activityTypeName: employee.activityType.name,
-        // Falls back to the employee's assignment when nothing is recorded yet
-        recordedActivityTypeId: entry?.activityTypeId ?? employee.activityTypeId,
-        recordedActivityName: entry?.activityType.name ?? employee.activityType.name,
-        partsCompleted: entry?.partsCompleted ?? null,
-        partsRejected: entry?.partsRejected ?? null,
-        notes: entry?.notes ?? "",
-        activityId: entry?.id ?? null,
-        /**
-         * When the entry was written up.
-         *
-         * The list is built per employee, so without this the only order
-         * available was the employee list's own - and the entry somebody just
-         * saved could land anywhere in it.
+
+        /** Every job this employee did on the day, each with its own counts. */
+        entries: entries.map((entry) => ({
+          activityId: entry.id,
+          activityTypeId: entry.activityTypeId,
+          activityTypeName: entry.activityType.name,
+          partsCompleted: entry.partsCompleted,
+          partsRejected: entry.partsRejected,
+          notes: entry.notes ?? "",
+          recordedAt: entry.createdAt,
+          recordedBy: entry.user?.name ?? null,
+          // The per-part breakdown, so the list can show what was worked on
+          // without a second request per row
+          items: entry.items,
+        })),
+
+        /*
+         * The employee's day, summed across their jobs. Null rather than 0
+         * when nothing is recorded: "did no work" and "not written up yet"
+         * are different answers, and the sheet colours them differently.
          */
-        recordedAt: entry?.createdAt ?? null,
-        recordedBy: entry?.user?.name ?? null,
-        // The per-part breakdown, so the list can show what was worked on
-        // without a second request per row
-        items: entry?.items ?? [],
+        partsCompleted: entries.length > 0 ? completed : null,
+        partsRejected: entries.length > 0 ? rejected : null,
+        /** Newest write across their entries, for ordering the recorded list. */
+        recordedAt:
+          entries.length > 0
+            ? entries.reduce(
+                (latest, e) => (e.createdAt > latest ? e.createdAt : latest),
+                entries[0].createdAt
+              )
+            : null,
       };
     });
 

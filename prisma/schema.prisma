@@ -295,7 +295,16 @@ model FettlingActivity {
   items        FettlingActivityItem[]
 
   // One record per employee per day - the day's work, broken down by part
-  @@unique([employeeId, date])
+  /**
+   * One entry per employee, per day, per activity.
+   *
+   * It used to be one per employee per day, which made a man who cut risers
+   * in the morning and fettled in the afternoon unrecordable - the second job
+   * came back as "already has an entry for this day". Uniqueness belongs a
+   * level down: a second entry for the SAME activity on the same day is still
+   * a correction of the first, which is what the old rule was protecting.
+   */
+  @@unique([employeeId, date, activityTypeId], map: "fettling_activities_employee_date_activity_key")
   @@index([date])
   @@index([activityTypeId])
   @@map("fettling_activities")
