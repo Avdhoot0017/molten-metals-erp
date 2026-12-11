@@ -3,7 +3,13 @@ import prisma from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 import { recordInclude } from "@/lib/production-record";
 import { formatWeight } from "@/lib/units";
-import { canRead, canWrite, canAmendCompletedBatch } from "@/lib/permissions";
+import {
+  canRead,
+  canWrite,
+  canAmendCompletedBatch,
+  canCloseBatch,
+} from "@/lib/permissions";
+import { rejectsJudgedInFettling } from "@/lib/parts";
 import {
   calculateDensityIndex,
   validateDensityPair,
@@ -241,6 +247,22 @@ export async function PATCH(
       return await completeBatch(id, record, body, session.id, { closing: false });
     }
     if (stage === "complete") {
+      /*
+       * Closing the batch weighs the scrap, and that is the fettling shop's
+       * entry - the runners are cut off the castings and put on their bench
+       * scale, and the figure goes straight into scrap stock. The production
+       * manager takes the heat as far as the castings count (stage "parts")
+       * and stops there.
+       */
+      if (!canCloseBatch(session)) {
+        return NextResponse.json(
+          {
+            error:
+              "The fettling shop closes a batch - they weigh the runner & raiser scrap it produced",
+          },
+          { status: 403 }
+        );
+      }
       return await completeBatch(id, record, body, session.id, { closing: true });
     }
 
@@ -993,7 +1015,17 @@ async function completeBatch(
     );
   }
 
-  const parts = await prisma.part.findMany({ where: { id: { in: partIds } } });
+  const parts = await prisma.part.findMany({
+    where: { id: { in: partIds } },
+    /*
+     * The routes come too, to answer one question: is this heat's
+     * rejected-part weight the furnace's figure or the fettling shop's?
+     * A decored casting cannot be judged until the sand is out of it.
+     */
+    include: {
+      routeSteps: { select: { activityType: { select: { judgesRejects: true } } } },
+    },
+  });
   if (parts.length !== partIds.length) {
     return NextResponse.json({ error: "Part not found" }, { status: 404 });
   }
@@ -1008,7 +1040,40 @@ async function completeBatch(
     closing || sent !== undefined ? parseFloat(String(sent)) || 0 : current;
   const runnerRaiserScrapNum = keep(runnerRaiserScrap, record.runnerRaiserScrap);
   const spillageScrapNum = keep(spillageScrap, record.spillageScrap);
-  const rejectedPartScrapNum = keep(rejectedPartScrap, record.rejectedPartScrap);
+
+  /*
+   * The rejected-part weight has an owner, and it is not always the same desk.
+   *
+   * Decored parts are judged in the fettling shop - until the core sand is
+   * knocked out nobody can say whether a casting is sound, so the shop finds
+   * the rejects and weighs them, and the figure arrives with the closing
+   * stage. A part with no decoring step is judged at the furnace as the
+   * castings come off, so that figure arrives with the castings count and the
+   * closing stage must not touch it.
+   *
+   * Whichever stage does not own it keeps what is already recorded. Echoing
+   * the recorded figure back is allowed, because the form sends every field it
+   * has on screen; trying to CHANGE it from the wrong stage is refused, so a
+   * misdirected correction is told where to go instead of vanishing.
+   */
+  const judgedInFettling = rejectsJudgedInFettling(parts);
+  const ownsRejectedWeight = judgedInFettling ? closing : !closing;
+  let rejectedPartScrapNum = record.rejectedPartScrap;
+  if (ownsRejectedWeight) {
+    rejectedPartScrapNum = keep(rejectedPartScrap, record.rejectedPartScrap);
+  } else if (rejectedPartScrap !== undefined) {
+    const asked = parseFloat(String(rejectedPartScrap)) || 0;
+    if (asked !== record.rejectedPartScrap) {
+      return NextResponse.json(
+        {
+          error: judgedInFettling
+            ? "These castings are decored, so the fettling shop weighs the rejected parts - that figure goes in when the batch is closed"
+            : "Nothing in this heat is decored, so the rejected parts are weighed at the furnace - that figure goes in with the castings count",
+        },
+        { status: 400 }
+      );
+    }
+  }
 
   for (const [label, value] of [
     ["Runner & raiser", runnerRaiserScrapNum],

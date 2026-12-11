@@ -213,7 +213,14 @@ async function validateRoute(
 const routeInclude = {
   routeSteps: {
     orderBy: { sequence: "asc" },
-    include: { activityType: { select: { id: true, name: true } } },
+    include: {
+      activityType: {
+        // judgesRejects comes too: the production screen reads it to work out
+        // whether this part's rejected-part weight is the furnace's figure or
+        // the fettling shop's. See lib/parts.ts.
+        select: { id: true, name: true, judgesRejects: true },
+      },
+    },
   },
 } satisfies Prisma.PartInclude;
 
