@@ -193,6 +193,22 @@ model ActivityType {
   name      String   @unique
   isActive  Boolean  @default(true)
   sortOrder Int      @default(0)
+
+  /**
+   * True for the process that decides whether a casting is good - decoring,
+   * normally.
+   *
+   * Until the core sand is knocked out nobody can see whether a casting is
+   * sound, and nobody can weigh it honestly either. So a part whose route
+   * passes through a process marked here has its rejected-part weight entered
+   * by the FETTLING SHOP, because that is where the rejects are found.
+   *
+   * A part with no such step is judged at the furnace as the castings come
+   * off, and the PRODUCTION MANAGER enters the weight with the castings count.
+   * Defaulted false, so nothing behaves differently until it is ticked in
+   * Settings. See partsJudgedInFettling in lib/parts.ts.
+   */
+  judgesRejects Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

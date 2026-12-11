@@ -87,6 +87,12 @@ interface ActivityTypeRow {
   id: string;
   name: string;
   isActive: boolean;
+  /**
+   * True for the process that decides whether a casting is good - decoring.
+   * Parts routed through it have their rejected-part weight entered by the
+   * fettling shop instead of at the furnace. See the ActivityType model.
+   */
+  judgesRejects: boolean;
 }
 
 interface UserData {
@@ -1970,7 +1976,7 @@ export default function SettingsPage() {
 
   const handleUpdateActivity = async (
     id: string,
-    patch: { name?: string; isActive?: boolean }
+    patch: { name?: string; isActive?: boolean; judgesRejects?: boolean }
   ) => {
     setActivityBusy(true);
     setActivityError(null);
@@ -2083,6 +2089,34 @@ export default function SettingsPage() {
               ) : (
                 <span className="flex-1 font-medium">{activity.name}</span>
               )}
+
+              {/*
+                * Which process judges the castings.
+                *
+                * Decoring, normally: until the core sand is out nobody can see
+                * whether a casting is sound, so for a part routed through it
+                * the rejected-part weight is the fettling shop's figure,
+                * entered when the batch is closed. A part that passes through
+                * nothing ticked here is judged at the furnace, and the
+                * production manager enters the weight with the castings count.
+                */}
+              <label
+                className="flex cursor-pointer items-center gap-2 text-sm text-[var(--muted-foreground)]"
+                title="Castings are judged good or rejected at this process - normally decoring. The fettling shop then enters the rejected-part weight instead of the production manager."
+              >
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 cursor-pointer accent-[var(--primary)]"
+                  checked={activity.judgesRejects}
+                  disabled={activityBusy}
+                  onChange={(e) =>
+                    void handleUpdateActivity(activity.id, {
+                      judgesRejects: e.target.checked,
+                    })
+                  }
+                />
+                Judges rejects
+              </label>
 
               <Badge variant={activity.isActive ? "success" : "default"}>
                 {activity.isActive ? "Active" : "Inactive"}

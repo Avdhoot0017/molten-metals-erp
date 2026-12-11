@@ -49,7 +49,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { name } = await request.json();
+    const { name, judgesRejects } = await request.json();
     if (!name?.trim()) {
       return NextResponse.json(
         { error: "Activity name is required" },
@@ -74,7 +74,13 @@ export async function POST(request: NextRequest) {
     });
 
     const type = await prisma.activityType.create({
-      data: { name: name.trim(), sortOrder: (last?.sortOrder ?? 0) + 1 },
+      data: {
+        name: name.trim(),
+        sortOrder: (last?.sortOrder ?? 0) + 1,
+        // Whether this is the process that decides a casting is good -
+        // decoring. Off unless asked for; see the ActivityType model.
+        judgesRejects: judgesRejects === true,
+      },
     });
 
     return NextResponse.json({ success: true, data: type }, { status: 201 });
@@ -101,7 +107,7 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const { id, name, isActive } = await request.json();
+    const { id, name, isActive, judgesRejects } = await request.json();
     if (!id) {
       return NextResponse.json({ error: "Activity ID is required" }, { status: 400 });
     }
@@ -151,6 +157,15 @@ export async function PUT(request: NextRequest) {
       data: {
         ...(name !== undefined ? { name: name.trim() } : {}),
         ...(isActive !== undefined ? { isActive } : {}),
+        /*
+         * Ticking this moves the rejected-part weight for every part routed
+         * through this process from the production manager to the fettling
+         * shop. It changes who may type a figure, never a figure already
+         * recorded - batches already closed keep theirs.
+         */
+        ...(judgesRejects !== undefined
+          ? { judgesRejects: judgesRejects === true }
+          : {}),
       },
     });
 

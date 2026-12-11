@@ -33,3 +33,41 @@ export function expectedScrapOf(part: CastingWeights): number | null {
   const scrap = part.pouringWeight - part.weightPerPiece;
   return scrap > 0 ? scrap : null;
 }
+
+/**
+ * A part whose route is known well enough to say who judges its rejects.
+ *
+ * Deliberately structural rather than a Prisma type: the production screen
+ * reads this off /api/parts, the production API reads it off its own query,
+ * and both have to reach the same answer.
+ */
+export interface RoutedPart {
+  routeSteps: Array<{ activityType: { judgesRejects: boolean } }>;
+}
+
+/**
+ * True when this part is judged in the fettling shop rather than at the
+ * furnace - that is, its route passes through decoring (or whatever else is
+ * ticked as deciding whether a casting is good).
+ *
+ * A part with no route at all is NOT judged in the shop: nothing downstream
+ * exists to find its rejects, so they are counted and weighed as the castings
+ * come off, which is how every part behaved before this existed.
+ */
+export function isJudgedInFettling(part: RoutedPart): boolean {
+  return part.routeSteps.some((step) => step.activityType.judgesRejects);
+}
+
+/**
+ * Who owns the rejected-part weight for a whole batch.
+ *
+ * A heat pours several parts and carries ONE rejected-part figure, so the
+ * question has to be answered for the batch rather than per line. The answer
+ * is "the fettling shop" as soon as ANY part in it is decored: those castings
+ * cannot be judged until the shop has had them, so the figure cannot be
+ * complete before then. Only when nothing in the heat is decored does the
+ * whole figure belong to the production manager.
+ */
+export function rejectsJudgedInFettling(parts: RoutedPart[]): boolean {
+  return parts.some(isJudgedInFettling);
+}
