@@ -7,7 +7,6 @@ import {
   canRead,
   canWrite,
   canAmendCompletedBatch,
-  canCloseBatch,
 } from "@/lib/permissions";
 import { rejectsJudgedInFettling } from "@/lib/parts";
 import {
@@ -57,6 +56,8 @@ function batchMovements(batch: {
   }>;
   runnerRaiserScrap: number;
   spillageScrap: number;
+  /** Metal poured into pigs. Same stock line as spillage, counted apart. */
+  piggingScrap?: number;
   rejectedPartScrap: number;
 }): Map<AluminumType, number> {
   const moves = new Map<AluminumType, number>();
@@ -83,7 +84,10 @@ function batchMovements(batch: {
   const grade = gradeName(batch.ingotGrade as AluminumType);
   const made: Record<string, number> = {
     RUNNER_RAISER: batch.runnerRaiserScrap,
-    SPILLAGE: batch.spillageScrap,
+    // Spillage and pigging are one stock line. They are weighed apart because
+    // the foundry counts them apart - one is spilt, the other is a decision
+    // about surplus metal - but both come back as spillage scrap.
+    SPILLAGE: batch.spillageScrap + (batch.piggingScrap ?? 0),
     REJECTED_PART: batch.rejectedPartScrap,
   };
   for (const form of SCRAP_FORMS) {
@@ -107,12 +111,25 @@ async function routesFor(partIds: string[]): Promise<Map<string, RouteStepRef[]>
   const steps = await prisma.partRouteStep.findMany({
     where: { partId: { in: partIds } },
     orderBy: { sequence: "asc" },
-    select: { id: true, partId: true, sequence: true, activityTypeId: true },
+    select: {
+      id: true,
+      partId: true,
+      sequence: true,
+      activityTypeId: true,
+      // Which station judges the castings, so productionMoves knows where a
+      // decored part's rejects have to queue up
+      activityType: { select: { judgesRejects: true } },
+    },
   });
   const byPart = new Map<string, RouteStepRef[]>();
   for (const step of steps) {
     const list = byPart.get(step.partId) ?? [];
-    list.push({ id: step.id, sequence: step.sequence, activityTypeId: step.activityTypeId });
+    list.push({
+      id: step.id,
+      sequence: step.sequence,
+      activityTypeId: step.activityTypeId,
+      judgesRejects: step.activityType.judgesRejects,
+    });
     byPart.set(step.partId, list);
   }
   return byPart;
@@ -248,21 +265,12 @@ export async function PATCH(
     }
     if (stage === "complete") {
       /*
-       * Closing the batch weighs the scrap, and that is the fettling shop's
-       * entry - the runners are cut off the castings and put on their bench
-       * scale, and the figure goes straight into scrap stock. The production
-       * manager takes the heat as far as the castings count (stage "parts")
-       * and stops there.
+       * Closing is the furnace's own last step, so production write access is
+       * all it takes. It was briefly restricted to the fettling shop, because
+       * closing asked for the runner & raiser weight - that weight now goes on
+       * the fettling sheet, where the runners are actually cut, so the
+       * restriction went with it.
        */
-      if (!canCloseBatch(session)) {
-        return NextResponse.json(
-          {
-            error:
-              "The fettling shop closes a batch - they weigh the runner & raiser scrap it produced",
-          },
-          { status: 403 }
-        );
-      }
       return await completeBatch(id, record, body, session.id, { closing: true });
     }
 
@@ -405,10 +413,12 @@ async function parseOutput(body: Record<string, unknown>) {
 
   const runnerRaiserScrap = Number(body.runnerRaiserScrap) || 0;
   const spillageScrap = Number(body.spillageScrap) || 0;
+  const piggingScrap = Number(body.piggingScrap) || 0;
   const rejectedPartScrap = Number(body.rejectedPartScrap) || 0;
   for (const [label, value] of [
     ["Runner & raiser", runnerRaiserScrap],
     ["Spillage", spillageScrap],
+    ["Pigging", piggingScrap],
     ["Rejected part", rejectedPartScrap],
   ] as const) {
     if (value < 0) {
@@ -428,8 +438,10 @@ async function parseOutput(body: Record<string, unknown>) {
     rejectedParts: normalised.reduce((s, i) => s + i.rejectedParts, 0),
     runnerRaiserScrap,
     spillageScrap,
+    piggingScrap,
     rejectedPartScrap,
-    totalScrap: runnerRaiserScrap + spillageScrap + rejectedPartScrap,
+    totalScrap:
+      runnerRaiserScrap + spillageScrap + piggingScrap + rejectedPartScrap,
     expectedOutput: normalised.reduce(
       (sum, i) => sum + i.goodParts * (partById.get(i.partId)?.weightPerPiece ?? 0),
       0
@@ -681,6 +693,7 @@ async function amendBatch(
     resultGradeId: charge.charge.resultGrade.id,
     runnerRaiserScrap: output.runnerRaiserScrap,
     spillageScrap: output.spillageScrap,
+    piggingScrap: output.piggingScrap,
     rejectedPartScrap: output.rejectedPartScrap,
     metalRemaining: heelOnRecord,
     // The charge as lines, in the shape batchMovements reads
@@ -916,11 +929,17 @@ async function completeBatch(
     metalRemaining: number | null;
     carriedTo: { batchNumber: string } | null;
     /** What this batch already put on the floor, if it is being amended. */
-    items: Array<{ partId: string; quantityProduced: number; goodParts: number }>;
+    items: Array<{
+      partId: string;
+      quantityProduced: number;
+      goodParts: number;
+      rejectedParts: number;
+    }>;
     ingotGrade: string;
     status: "PENDING" | "UPDATED" | "COMPLETED";
     runnerRaiserScrap: number;
     spillageScrap: number;
+    piggingScrap: number;
     rejectedPartScrap: number;
     notes: string | null;
     /** Null for a batch recorded before furnace tracking. */
@@ -934,6 +953,7 @@ async function completeBatch(
     items,
     runnerRaiserScrap,
     spillageScrap,
+    piggingScrap,
     rejectedPartScrap,
     metalRemaining,
     notes,
@@ -954,6 +974,7 @@ async function completeBatch(
       quantityProduced: i.quantityProduced,
       goodParts: i.goodParts,
     }));
+
 
   if (sourceItems.length === 0) {
     return NextResponse.json(
@@ -1036,10 +1057,50 @@ async function completeBatch(
    * leave whatever scrap the batch already has alone - reading a missing field
    * as 0 would wipe it.
    */
+  /*
+   * `|| 0` on both sides on purpose. A missing field has to read as 0 rather
+   * than NaN: these figures are added together and written to stock, and one
+   * NaN turns a stock line into NaN, which no later correction can repair
+   * because every comparison against it is false. The way that happens in
+   * practice is a Prisma client older than the database - the gap between
+   * `migrate deploy` and the server restart - where a column the schema has
+   * reads as undefined.
+   */
   const keep = (sent: unknown, current: number) =>
-    closing || sent !== undefined ? parseFloat(String(sent)) || 0 : current;
-  const runnerRaiserScrapNum = keep(runnerRaiserScrap, record.runnerRaiserScrap);
+    closing || sent !== undefined
+      ? parseFloat(String(sent)) || 0
+      : Number(current) || 0;
   const spillageScrapNum = keep(spillageScrap, record.spillageScrap);
+  const piggingScrapNum = keep(piggingScrap, record.piggingScrap);
+
+  /*
+   * The runner & riser is not this desk's figure any more.
+   *
+   * It is still attached to the casting when the heat closes - it comes off at
+   * riser cutting, in the fettling shop, and goes on their scale. Asking the
+   * furnace for it asked for a weight that does not exist yet, so it was
+   * estimated from the part's drawing or left at nothing.
+   *
+   * What is already recorded stays recorded: every batch closed before this
+   * carries a real figure here and booked real stock against it. An admin can
+   * still correct one through Amend, which is a different path entirely.
+   * Echoing the stored value back is fine - the form sends what it has on
+   * screen - but changing it from here is refused rather than ignored, so a
+   * misdirected weight is told where it belongs instead of disappearing.
+   */
+  const runnerRaiserScrapNum = record.runnerRaiserScrap;
+  if (runnerRaiserScrap !== undefined) {
+    const asked = parseFloat(String(runnerRaiserScrap)) || 0;
+    if (asked !== record.runnerRaiserScrap) {
+      return NextResponse.json(
+        {
+          error:
+            "The runner & riser is cut off in the fettling shop, so it is weighed there - enter it on the fettling sheet against riser cutting, not on the batch",
+        },
+        { status: 400 }
+      );
+    }
+  }
 
   /*
    * The rejected-part weight has an owner, and it is not always the same desk.
@@ -1057,7 +1118,7 @@ async function completeBatch(
    * misdirected correction is told where to go instead of vanishing.
    */
   const judgedInFettling = rejectsJudgedInFettling(parts);
-  const ownsRejectedWeight = judgedInFettling ? closing : !closing;
+  const ownsRejectedWeight = !judgedInFettling && !closing;
   let rejectedPartScrapNum = record.rejectedPartScrap;
   if (ownsRejectedWeight) {
     rejectedPartScrapNum = keep(rejectedPartScrap, record.rejectedPartScrap);
@@ -1067,7 +1128,7 @@ async function completeBatch(
       return NextResponse.json(
         {
           error: judgedInFettling
-            ? "These castings are decored, so the fettling shop weighs the rejected parts - that figure goes in when the batch is closed"
+            ? "These castings are decored, so their rejects are weighed in the fettling shop - the weight goes on the fettling sheet when the rejected castings are decored, not on the batch"
             : "Nothing in this heat is decored, so the rejected parts are weighed at the furnace - that figure goes in with the castings count",
         },
         { status: 400 }
@@ -1078,6 +1139,7 @@ async function completeBatch(
   for (const [label, value] of [
     ["Runner & raiser", runnerRaiserScrapNum],
     ["Spillage", spillageScrapNum],
+    ["Pigging", piggingScrapNum],
     ["Rejected part", rejectedPartScrapNum],
   ] as const) {
     if (value < 0) {
@@ -1202,7 +1264,10 @@ async function completeBatch(
   const rejectedPartsNum = normalisedItems.reduce((s, i) => s + i.rejectedParts, 0);
 
   const totalScrap =
-    runnerRaiserScrapNum + spillageScrapNum + rejectedPartScrapNum;
+    runnerRaiserScrapNum +
+    spillageScrapNum +
+    piggingScrapNum +
+    rejectedPartScrapNum;
 
   // Expected output weight is the sum of each line's good parts x its weight
   const expectedOutput = normalisedItems.reduce(
@@ -1220,13 +1285,23 @@ async function completeBatch(
   // Scrap takes the grade of the heat it came off
   const batchGrade = gradeName(record.ingotGrade as never);
 
-  // A correction that lowers the scrap figure takes metal back out of stock,
-  // and that stock may already have been re-melted into another heat. Check
-  // before writing anything rather than leaving a line negative.
-  if (record.status === "COMPLETED") {
+  /*
+   * A correction that lowers a scrap figure takes metal back out of stock, and
+   * that stock may already have been re-melted into another heat. Check before
+   * writing anything rather than leaving a line negative.
+   *
+   * Runs for any batch, not just a closed one: a figure first entered at the
+   * castings stage can be lowered while the batch is still open, and that
+   * takes real metal back out of a real stock line.
+   */
+  {
     const reductions = [
       { form: "RUNNER_RAISER" as const, was: record.runnerRaiserScrap, now: runnerRaiserScrapNum },
-      { form: "SPILLAGE" as const, was: record.spillageScrap, now: spillageScrapNum },
+      {
+        form: "SPILLAGE" as const,
+        was: record.spillageScrap + record.piggingScrap,
+        now: spillageScrapNum + piggingScrapNum,
+      },
       { form: "REJECTED_PART" as const, was: record.rejectedPartScrap, now: rejectedPartScrapNum },
     ];
     for (const r of reductions) {
@@ -1248,11 +1323,14 @@ async function completeBatch(
 
   /*
    * Good castings become pieces on the shop floor, waiting at the first
-   * station of each part's route.
+   * station of each part's route. A part with no route has nothing defined to
+   * do to it, so its castings go straight to finished stock.
    *
-   * Rejected castings do not: they were scrapped at the furnace and booked as
-   * metal, so they never became pieces. A part with no route has nothing
-   * defined to do to it, so its castings go straight to finished stock.
+   * Rejected castings usually do not: they were judged at the furnace, weighed
+   * there and booked to the melt as metal, so they never became pieces.
+   * A DECORED part is the exception - its rejects still have their cores in
+   * them and cannot be melted until the sand is out, so they queue at the
+   * decoring station in a pile of their own. See productionMoves.
    *
    * On an amendment only the difference moves, so correcting 10 good to 8
    * takes 2 back out - and is refused if a station has already worked them.
@@ -1270,7 +1348,14 @@ async function completeBatch(
   const pieceBefore =
     record.items.length > 0
       ? productionMoves(
-          record.items.map((i) => ({ partId: i.partId, goodParts: i.goodParts })),
+          record.items.map((i) => ({
+            partId: i.partId,
+            goodParts: i.goodParts,
+            // Carried through because a decored part's rejects are pieces on
+            // the floor now. Without them, recording the castings a second
+            // time would stack a fresh reject pile on top of the first.
+            rejectedParts: i.rejectedParts,
+          })),
           routes
         )
       : new Map();
@@ -1303,6 +1388,7 @@ async function completeBatch(
         rejectedParts: rejectedPartsNum,
         runnerRaiserScrap: runnerRaiserScrapNum,
         spillageScrap: spillageScrapNum,
+        piggingScrap: piggingScrapNum,
         rejectedPartScrap: rejectedPartScrapNum,
         metalRemaining: heel,
         totalScrap,
@@ -1312,27 +1398,39 @@ async function completeBatch(
       include: recordInclude,
     });
 
-    // Book the scrap this batch generated, onto this grade's stock lines.
-    //
-    // An amendment moves only the DIFFERENCE from what was booked before.
-    // Re-crediting the full figure would count the same scrap twice, and the
-    // amount can go down as well as up, so a correction may remove metal.
-    const wasCompleted = record.status === "COMPLETED";
+    /*
+     * Book the scrap this batch generated, onto this grade's stock lines.
+     *
+     * Only the DIFFERENCE moves. `already` is what this batch has booked so
+     * far, and that is simply the figure it has stored - whichever stage put
+     * it there, the stored value and the booked value are the same number.
+     *
+     * It used to read `wasCompleted ? record.x : 0`, which was right only
+     * while the closing stage was the first and last place any scrap figure
+     * was entered. Once the rejected-part weight moved to the CASTINGS stage,
+     * closing the batch found a stored 2 kg, an `already` of 0, and booked the
+     * same 2 kg a second time - and re-saving the castings count did it again.
+     * The stock line then held metal no batch could account for, and deleting
+     * the batch gave back only one of the two credits.
+     */
     const scrapGenerated = [
       {
         type: materialType("RUNNER_RAISER", batchGrade),
         amount: runnerRaiserScrapNum,
-        already: wasCompleted ? record.runnerRaiserScrap : 0,
+        already: record.runnerRaiserScrap,
       },
       {
+        // Spillage and pigging share a stock line - both are metal that never
+        // reached a mould. They are weighed apart only so the batch can say
+        // which was which.
         type: materialType("SPILLAGE", batchGrade),
-        amount: spillageScrapNum,
-        already: wasCompleted ? record.spillageScrap : 0,
+        amount: spillageScrapNum + piggingScrapNum,
+        already: record.spillageScrap + record.piggingScrap,
       },
       {
         type: materialType("REJECTED_PART", batchGrade),
         amount: rejectedPartScrapNum,
-        already: wasCompleted ? record.rejectedPartScrap : 0,
+        already: record.rejectedPartScrap,
       },
     ];
 
@@ -1352,15 +1450,19 @@ async function completeBatch(
       await tx.inventoryLog.create({
         data: {
           type: scrap.type,
-          action: wasCompleted ? "ADJUST" : "ADD",
+          // A correction, if this line had a figure before; otherwise the
+          // first booking. Reads off the figures rather than the status, which
+          // said "ADD" for a correction made before the batch was closed.
+          action: scrap.already !== 0 ? "ADJUST" : "ADD",
           quantity: delta,
           previousQty: prevQty,
           newQty: prevQty + delta,
           reference: "Production",
           referenceId: id,
-          notes: wasCompleted
-            ? `Corrected on production batch ${updated.batchNumber} (was ${scrap.already} g, now ${scrap.amount} g)`
-            : `Generated from production batch ${updated.batchNumber}`,
+          notes:
+            scrap.already !== 0
+              ? `Corrected on production batch ${updated.batchNumber} (was ${scrap.already} g, now ${scrap.amount} g)`
+              : `Generated from production batch ${updated.batchNumber}`,
           createdBy: userId,
         },
       });
@@ -1369,7 +1471,7 @@ async function completeBatch(
     const refusal = await applyStageMoves(tx, pieceDeltas, {
       reference: "PRODUCTION",
       referenceId: id,
-      notes: `Good castings from batch ${updated.batchNumber}`,
+      notes: `Castings from batch ${updated.batchNumber}`,
       userId,
       describe: (partId, stageKey) =>
         describeStage(stageKey, routes.get(partId) ?? [], processNames),

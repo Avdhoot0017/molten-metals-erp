@@ -64,7 +64,8 @@ interface ReportRow {
   routeSteps: Array<{
     id: string;
     sequence: number;
-    activityType: { id: string; name: string };
+    /** judgesRejects marks the station holding a rejected-castings pile. */
+    activityType: { id: string; name: string; judgesRejects?: boolean };
   }>;
   inProcess: number;
   inRework: number;
@@ -216,6 +217,11 @@ type StationData = {
   position: number;
   waiting: number;
   rework: number;
+  /**
+   * Castings the furnace rejected that are standing here waiting for this
+   * station's work before they can be melted. Only a judging station has any.
+   */
+  rejects: number;
   countable: boolean;
   onCount: () => void;
 };
@@ -249,6 +255,16 @@ function StationNode({ data }: NodeProps<Node<StationData>>) {
         <p className="mt-1 flex items-center gap-1 text-xs text-amber-700">
           <Wrench className="h-3 w-3" />
           {data.rework} for repair
+        </p>
+      )}
+      {/* Drawn separately from "waiting" because these are not going on down
+          the route - they are going to the furnace once this station has had
+          them. Folded into the waiting figure, a station would look like it
+          had work in hand that was never going to come out the other end. */}
+      {data.rejects > 0 && (
+        <p className="mt-1 flex items-center gap-1 text-xs text-red-700">
+          <Recycle className="h-3 w-3" />
+          {data.rejects} rejected, to decore
         </p>
       )}
       {data.countable && (
@@ -584,6 +600,21 @@ export default function ShopFloorPage() {
         label: `${step.sequence}. ${step.activityType.name} - repair pile`,
         current: at(`REWORK:${step.id}`),
       });
+      /*
+       * The rejected-castings pile, countable like any other place.
+       *
+       * Offered only where there is one - a judging station, or any station
+       * that still holds such a pile after the tick was taken off it. Listing
+       * it against every step would be five empty rows per part, and a place
+       * that cannot hold anything is not a place anyone needs to count.
+       */
+      if (step.activityType.judgesRejects || at(`REJECT:${step.id}`) > 0) {
+        places.push({
+          stageKey: `REJECT:${step.id}`,
+          label: `${step.sequence}. ${step.activityType.name} - rejected castings`,
+          current: at(`REJECT:${step.id}`),
+        });
+      }
     }
     places.push({ stageKey: "READY", label: "Finished stock", current: at("READY") });
     for (const off of selected.offRouteStages) {
@@ -591,6 +622,8 @@ export default function ShopFloorPage() {
         stageKey: off.stageKey,
         label: off.stageKey.startsWith("REWORK:")
           ? "Stranded repair pile (step removed from the route)"
+          : off.stageKey.startsWith("REJECT:")
+          ? "Stranded rejected castings (step removed from the route)"
           : "Stranded at a step removed from the route",
         current: off.quantity,
       });
@@ -881,6 +914,7 @@ export default function ShopFloorPage() {
           position: step.sequence,
           waiting: quantityAt(selected, key),
           rework: quantityAt(selected, `REWORK:${step.id}`),
+          rejects: quantityAt(selected, `REJECT:${step.id}`),
           countable: canCount,
           onCount: () => openCount(selected, key, step.activityType.name),
         },
@@ -1415,6 +1449,8 @@ export default function ShopFloorPage() {
                           <span className="min-w-0 truncate font-mono text-xs text-[var(--muted-foreground)]">
                             {st.stageKey.startsWith("REWORK:")
                               ? "repair pile from a removed step"
+                              : st.stageKey.startsWith("REJECT:")
+                              ? "rejected castings at a removed step"
                               : "a removed step"}
                           </span>
                           <span className="flex shrink-0 items-center gap-2">

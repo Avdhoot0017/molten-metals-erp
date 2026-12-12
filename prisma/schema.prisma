@@ -189,28 +189,26 @@ model Part {
 // A fettling shop operation (riser cutting, belt sander, ...).
 // Admin-managed in Settings so new operations can be added without a deploy.
 model ActivityType {
-  id        String   @id @default(cuid())
-  name      String   @unique
-  isActive  Boolean  @default(true)
-  sortOrder Int      @default(0)
+  id        String  @id @default(cuid())
+  name      String  @unique
+  isActive  Boolean @default(true)
+  sortOrder Int     @default(0)
 
   /**
    * True for the process that decides whether a casting is good - decoring,
    * normally.
-   *
    * Until the core sand is knocked out nobody can see whether a casting is
    * sound, and nobody can weigh it honestly either. So a part whose route
    * passes through a process marked here has its rejected-part weight entered
    * by the FETTLING SHOP, because that is where the rejects are found.
-   *
    * A part with no such step is judged at the furnace as the castings come
    * off, and the PRODUCTION MANAGER enters the weight with the castings count.
    * Defaulted false, so nothing behaves differently until it is ticked in
-   * Settings. See partsJudgedInFettling in lib/parts.ts.
+   * Settings. See rejectsJudgedInFettling in lib/parts.ts.
    */
-  judgesRejects Boolean @default(false)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  judgesRejects Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
   employees  Employee[]
   activities FettlingActivity[]
@@ -248,6 +246,7 @@ model PartRouteStep {
   fettlingItems FettlingActivityItem[] @relation("ItemRouteStep")
   reworkItems   FettlingActivityItem[] @relation("ItemReworkFrom")
   returnedItems FettlingActivityItem[] @relation("ItemReturnTo")
+  rejectItems   FettlingActivityItem[] @relation("ItemRejectQueue")
 
   // One part cannot have two steps in the same position...
   @@unique([partId, sequence])
@@ -312,8 +311,8 @@ model FettlingActivity {
 
   // One record per employee per day - the day's work, broken down by part
   /**
+   * /**
    * One entry per employee, per day, per activity.
-   *
    * It used to be one per employee per day, which made a man who cut risers
    * in the morning and fettled in the afternoon unrecordable - the second job
    * came back as "already has an entry for this day". Uniqueness belongs a
@@ -345,6 +344,21 @@ model FettlingActivityItem {
   rejectedWeight Float?
 
   /**
+   * The runner & riser cut off this part's castings, in grams.
+   * It is weighed HERE, not on the production batch. The runner is still
+   * attached to the casting when it leaves the furnace - it comes off at
+   * riser cutting, in this shop, and goes on this shop's scale. Asking the
+   * production manager for it when a heat was closed asked for a weight that
+   * did not exist yet, so it was estimated or left at nothing.
+   * Per part line because the alloy comes from the part, and the scrap takes
+   * the part's grade: a day covering an LM6 part and an LM9 part produces two
+   * different stock lines, which a single figure for the day could not name.
+   * Null means no runner was weighed on this line - the honest answer for
+   * every line recorded before this, and for a bench that cuts no risers.
+   */
+  runnerRaiserWeight Float?
+
+  /**
    * The station in the part's route this work belongs to.
    * Null for two reasons, both meaning "not part of the piece flow": an entry
    * recorded before routing existed, or a part with no route at all. Those
@@ -372,6 +386,20 @@ model FettlingActivityItem {
   reworkFromStepId String?
 
   /**
+   * Set when this entry is working the REJECTED-CASTING pile at a station
+   * rather than its ordinary queue.
+   * A casting rejected at the furnace still has its core in it, so it cannot
+   * be melted until the sand is knocked out - it waits at the decoring
+   * station like a good one, in a pile of its own. Working that pile is not
+   * route work: nothing it produces moves on down the route. Every piece
+   * either goes to the melt or, if a weld can save it, to that station's
+   * repair bench.
+   * Exactly one of routeStepId, reworkFromStepId and this is set; all three
+   * null means the line moves no pieces at all.
+   */
+  rejectFromStepId String?
+
+  /**
    * Where repaired pieces rejoin the route.
    * Defaults to the step that rejected them, and may be ANY step of the
    * part's route. A weld can undo work that has to be redone, or leave a
@@ -385,13 +413,17 @@ model FettlingActivityItem {
   part           Part             @relation(fields: [partId], references: [id])
   routeStep      PartRouteStep?   @relation("ItemRouteStep", fields: [routeStepId], references: [id])
   reworkFromStep PartRouteStep?   @relation("ItemReworkFrom", fields: [reworkFromStepId], references: [id])
+  rejectFromStep PartRouteStep?   @relation("ItemRejectQueue", fields: [rejectFromStepId], references: [id])
   returnStep     PartRouteStep?   @relation("ItemReturnTo", fields: [returnStepId], references: [id])
 
   /**
    * Uniqueness lives in the database as two PARTIAL indexes, which Prisma
    * cannot express here (it has no "where" on @@unique):
-   * one row per part for ROUTE work          (reworkFromStepId IS NULL)
+   * one row per part for ROUTE work   (reworkFromStepId AND rejectFromStepId
+   * both NULL)
    * one row per part PER PILE for repair     (reworkFromStepId IS NOT NULL)
+   * one row per part PER PILE for the reject queue
+   * (rejectFromStepId IS NOT NULL)
    * A welder working a part's rejects from two different stations needs a row
    * for each; a second row for the SAME pile is still refused, which is what
    * stops the same pieces being counted twice. See the migration
@@ -399,6 +431,7 @@ model FettlingActivityItem {
    */
   @@index([activityId])
   @@index([partId])
+  @@index([rejectFromStepId])
   @@map("fettling_activity_items")
 }
 
@@ -420,11 +453,16 @@ model AppSetting {
  * Where a piece is sitting.
  * WAITING - queued at a station, not yet worked
  * REWORK  - failed at a station and sent for repair rather than to the melt
+ * REJECT  - rejected at the furnace, but still needs this station's work
+ * before it can be melted. A cored casting cannot go in the furnace
+ * with its sand still in it, so it queues at decoring in its own
+ * pile: same station as the good castings, different destination.
  * READY   - through the whole route, finished stock
  */
 enum StageKind {
   WAITING
   REWORK
+  REJECT
   READY
 }
 
@@ -510,7 +548,6 @@ model PartStageLog {
 // carried on scrap exactly as it is on ingot, and the two never mix.
 /**
  * The twelve material names this system started with.
- *
  * Nothing uses this any more - stock lines are text, composed from the alloy
  * master (see lib/ingot.ts). It is kept so the database type it created is
  * still described by this schema rather than showing up as drift, and as a
@@ -655,28 +692,29 @@ enum POStatus {
 
 // Purchase Order for buying ingots
 model PurchaseOrder {
-  id            String       @id @default(cuid())
-  poNumber      String       @unique
+  id            String    @id @default(cuid())
+  poNumber      String    @unique
   supplierId    String
-  orderDate     DateTime     @default(now())
+  orderDate     DateTime  @default(now())
   expectedDate  DateTime?
   deliveredDate DateTime?
   quantity      Float // Weight in grams
   // The ingot grade ordered. Delivery adds the quantity to this grade's stock.
   /**
+   * /**
    * Which stock line this ingot is bought into, as "INGOT_<grade>".
    * Text rather than an enum for the same reason as inventory: the grades are
    * rows the admin maintains, and an order may be placed for an alloy that
    * did not exist when this code was written.
    */
-  ingotType     String       @default("INGOT_LM6")
+  ingotType     String    @default("INGOT_LM6")
   pricePerKg    Float // Price per kg
   totalAmount   Float // Total amount
-  status        POStatus     @default(PENDING)
+  status        POStatus  @default(PENDING)
   notes         String?
   createdBy     String
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
   // Relations
   supplier Supplier @relation(fields: [supplierId], references: [id])
@@ -843,19 +881,17 @@ model Furnace {
 
   /**
    * How much metal this bhatti holds, in grams.
-   *
    * Null means nobody has recorded it, which is honest rather than tidy: a
    * default would be an invention, and 0 would claim the furnace holds
    * nothing. Every capacity check skips a furnace with no figure, so batches
    * on an unmeasured furnace behave exactly as they did before this existed.
-   *
    * Once it IS set, it is the ceiling on two things: what may be charged into
    * a heat, and how much metal may be said to be left in the furnace when the
    * heat closes. The second is the one that matters - a leftover larger than
    * the furnace is how 201 kg of metal that never existed got carried into a
    * later batch.
    */
-  capacity Float?
+  capacity  Float?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -974,8 +1010,32 @@ model ProductionRecord {
   rejectedParts    Int @default(0) // Number of rejected parts
 
   // Scrap generated (in grams)
+  /**
+   * /**
+   * DEPRECATED as an entry field - still the stored total and still the
+   * figure that booked this batch's runner & riser stock.
+   * The runner comes off the casting at riser cutting, in the fettling shop,
+   * and is weighed there: new batches leave this at 0 and the weight arrives
+   * on FettlingActivityItem.runnerRaiserWeight instead. Kept, and kept
+   * accurate, because every batch closed before the change carries its real
+   * figure here and the stock it booked has to stay explainable. Admins can
+   * still correct it through Amend.
+   */
   runnerRaiserScrap Float @default(0)
   spillageScrap     Float @default(0)
+
+  /**
+   * Metal deliberately poured into pigs rather than spilt, in grams.
+   * Books to the SAME stock line as spillage - both are metal that never
+   * reached a mould and both come back as spillage scrap - but the foundry
+   * counts them apart, because one is waste and the other is a choice made
+   * about surplus metal. One box for the two lost that distinction the
+   * moment it was typed.
+   * Defaults to 0: a batch closed before this was asked for has whatever
+   * pigging it produced inside its spillage figure, and splitting it after
+   * the fact would be inventing a number.
+   */
+  piggingScrap      Float @default(0)
   rejectedPartScrap Float @default(0)
 
   // Free-form composition / custom fields entered per batch, stored as an
@@ -1115,7 +1175,6 @@ model Dispatch {
   /**
    * The two people answerable for the load: the man who supervised the
    * loading, and the one who passed the castings on quality before they went.
-   *
    * Written as names rather than picked from the employee list. The person who
    * loads a lorry is often not on the payroll list - a driver, a contractor,
    * somebody covering a shift - and a note that could not be saved because the

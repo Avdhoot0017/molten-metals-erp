@@ -184,23 +184,17 @@ export function canAmendCompletedBatch(user: RoleHolder | null | undefined) {
   return user?.role === "ADMIN";
 }
 
-/**
- * Who may close a batch - the stage that weighs the scrap it produced.
+/*
+ * There was a canCloseBatch here, restricting the closing stage to the
+ * fettling manager and admins. It existed for one reason: closing asked for
+ * the runner & raiser weight, and that is weighed in the fettling shop.
  *
- * Closing a heat is not the last click of the melting job; it is the fettling
- * shop's entry. The runner and raiser scrap is cut off the castings and put on
- * the bench scale down there, hours or days after the furnace was tapped, and
- * the figure that goes in is booked straight into scrap stock. So the person
- * who weighed it is the person who records it.
- *
- * That leaves the production manager stages 1 to 3 - charge, melt reading and
- * the castings count - which is what they actually witness. It is the same
- * reasoning as canAdjustScrapStock below: scrap figures belong with whoever
- * can answer for them.
+ * The weight has since moved to where it is actually produced - the fettling
+ * sheet, per part line, at riser cutting - so the reason is gone with it.
+ * Closing a batch is now what it looks like: the last step of the melting job,
+ * done by whoever runs the furnace. Ordinary production write access covers
+ * it, which is where it started.
  */
-export function canCloseBatch(user: RoleHolder | null | undefined) {
-  return user?.role === "ADMIN" || user?.role === "FETTLING_MANAGER";
-}
 
 /**
  * Only an admin may add or remove SCRAP stock by hand.

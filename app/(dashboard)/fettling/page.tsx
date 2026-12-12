@@ -29,6 +29,24 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { formatDate } from "@/lib/utils";
 /** The form's way of saying "all of this part's repair piles at once". */
 const COMBINED_REPAIR = "REWORK:ALL";
+
+/**
+ * The queue a saved line was worked from, as the form names it.
+ *
+ * Three shapes, and the order matters: a repair line and a reject-pile line
+ * both leave routeStepId null, so whichever is set has to be read first.
+ * Empty means the line moves no pieces - a part with no route.
+ */
+function queueKeyOf(item: {
+  reworkFromStepId: string | null;
+  rejectFromStepId: string | null;
+  routeStepId: string | null;
+}): string {
+  if (item.reworkFromStepId) return `REWORK:${item.reworkFromStepId}`;
+  if (item.rejectFromStepId) return `REJECT:${item.rejectFromStepId}`;
+  if (item.routeStepId) return `STEP:${item.routeStepId}`;
+  return "";
+}
 import {
   announcePiecesChanged,
   useRefreshOnChange,
@@ -54,7 +72,13 @@ interface PartRef {
     id: string;
     sequence: number;
     activityTypeId: string;
-    activityType: { id: string; name: string };
+    /**
+     * judgesRejects marks the station that decides whether a casting is good -
+     * decoring, normally. It is what puts a second, separate pile at that
+     * station: the castings the furnace already turned down, which still need
+     * this work before they can be melted.
+     */
+    activityType: { id: string; name: string; judgesRejects?: boolean };
   }>;
 }
 
@@ -65,9 +89,13 @@ interface ActivityItem {
   partsRejected: number;
   /** Weighed scrap in grams; null where the calculation was left to stand. */
   rejectedWeight: number | null;
+  /** The runner & riser cut off this line's castings, in grams. */
+  runnerRaiserWeight: number | null;
   routeStepId: string | null;
   reworkQty: number;
   reworkFromStepId: string | null;
+  /** Set when this line cleared a station's rejected-casting pile. */
+  rejectFromStepId: string | null;
   returnStepId: string | null;
   part: PartRef;
 }
@@ -141,8 +169,17 @@ interface DraftLine {
   /** Weighed scrap in kg as typed. Blank means "use the calculation". */
   rejectedWeight: string;
   /**
-   * Which queue this work draws from: "STEP:<id>" for the route, or
-   * "REWORK:<id>" for repairing what a station rejected.
+   * The runner & riser cut off this part's castings, in kg as typed.
+   *
+   * Blank means none was weighed. It is asked for on every line because the
+   * runner comes off wherever the shop cuts it, and only the bench knows
+   * whether this job produced any.
+   */
+  runnerRaiserWeight: string;
+  /**
+   * Which queue this work draws from: "STEP:<id>" for the route,
+   * "REWORK:<id>" for repairing what a station rejected, or "REJECT:<id>" for
+   * the castings the furnace rejected that are waiting on this station.
    */
   source: string;
   /** Of the rejects, how many are worth repairing rather than melting. */
@@ -435,8 +472,12 @@ export default function FettlingPage() {
       const here = route.findIndex(
         (r) => r.sequence === stage.routeStep?.sequence
       );
+      // A reject pile is not fed by the bench before it - every piece in it
+      // came off the furnace already turned down
       const cameFrom =
-        here <= 0
+        stage.kind === "REJECT"
+          ? "rejected at the furnace"
+          : here <= 0
           ? "cast at the furnace"
           : `${route[here - 1].activityType.name}`;
 
@@ -469,6 +510,32 @@ export default function FettlingPage() {
           label: `${own.activityType.name} queue - ${available} waiting`,
           available,
         });
+
+        /*
+         * The second pile at a judging station: the castings the furnace
+         * already turned down.
+         *
+         * A cored casting cannot be melted with its sand still in it, so a
+         * reject waits here for the same work a good one gets - and then goes
+         * to the furnace instead of down the route. The two piles are offered
+         * separately because they are two different jobs with two different
+         * outcomes, and the bench knows which tray it worked.
+         *
+         * Offered only when there is something in it, except when the entry
+         * being edited is the thing that emptied it - otherwise that entry
+         * could not be reopened.
+         */
+        if (own.activityType.judgesRejects) {
+          const rejectKey = `REJECT:${own.id}`;
+          const rejects = availableIn(partId, rejectKey);
+          if (rejects > 0) {
+            options.push({
+              value: rejectKey,
+              label: `Rejected castings - ${rejects} waiting to be decored`,
+              available: rejects,
+            });
+          }
+        }
         return options;
       }
 
@@ -587,13 +654,7 @@ export default function FettlingPage() {
     setOwnTaken(
       new Map(
         items.map((i) => [
-          `${i.partId}|${
-            i.reworkFromStepId
-              ? `REWORK:${i.reworkFromStepId}`
-              : i.routeStepId
-              ? `STEP:${i.routeStepId}`
-              : ""
-          }`,
+          `${i.partId}|${queueKeyOf(i)}`,
           i.partsCompleted,
         ])
       )
@@ -624,17 +685,19 @@ export default function FettlingPage() {
       items.map((i) => ({
         // A repaired part can appear once per pile, so the part id alone no
         // longer identifies a line
-        key: `${i.partId}|${i.reworkFromStepId ?? i.routeStepId ?? ""}`,
+        key: `${i.partId}|${
+          i.reworkFromStepId ?? i.rejectFromStepId ?? i.routeStepId ?? ""
+        }`,
         partId: i.partId,
         partsCompleted: String(i.partsCompleted),
         partsRejected: i.partsRejected ? String(i.partsRejected) : "",
         rejectedWeight:
           i.rejectedWeight === null ? "" : weightToInput(i.rejectedWeight),
-        source: i.reworkFromStepId
-          ? `REWORK:${i.reworkFromStepId}`
-          : i.routeStepId
-          ? `STEP:${i.routeStepId}`
-          : "",
+        runnerRaiserWeight:
+          i.runnerRaiserWeight === null
+            ? ""
+            : weightToInput(i.runnerRaiserWeight),
+        source: queueKeyOf(i),
         reworkQty: i.reworkQty ? String(i.reworkQty) : "",
         returnTo: i.returnStepId ?? "",
       }))
@@ -661,6 +724,7 @@ export default function FettlingPage() {
         partsCompleted: "",
         partsRejected: "",
         rejectedWeight: "",
+        runnerRaiserWeight: "",
         // The station's own queue by default; repair work is the exception
         source: sourcesFor(partId)[0]?.value ?? "",
         reworkQty: "",
@@ -687,6 +751,18 @@ export default function FettlingPage() {
     setLines((current) => {
       let changed = false;
       const next = current.map((line) => {
+        /*
+         * A reject pile has nothing to split: every casting in it was turned
+         * down at the furnace before this bench saw it. So "rejected" is not a
+         * judgement to be entered here, it is the count itself - kept in step
+         * rather than typed, because the server refuses anything else and a
+         * form that can be filled in wrongly will be.
+         */
+        if (line.source.startsWith("REJECT:")) {
+          return line.partsRejected === line.partsCompleted
+            ? line
+            : ((changed = true), { ...line, partsRejected: line.partsCompleted });
+        }
         if (manualRework.has(line.partId)) return line;
         // A repair line's own failures go to the melt - a piece that could not
         // be saved at the bench does not go back to it
@@ -773,6 +849,12 @@ export default function FettlingPage() {
           l.rejectedWeight.trim() === ""
             ? null
             : parseWeightInput(l.rejectedWeight),
+        // Blank is null, not 0: nobody weighed a runner on this line, which is
+        // not the same as having weighed one and read nothing
+        runnerRaiserWeight:
+          l.runnerRaiserWeight.trim() === ""
+            ? null
+            : parseWeightInput(l.runnerRaiserWeight),
         source: l.source || null,
         reworkQty: parseInt(l.reworkQty) || 0,
         returnTo: l.returnTo || null,
@@ -1277,6 +1359,13 @@ export default function FettlingPage() {
                   const sources = sourcesFor(line.partId);
                   const chosen = sources.find((o) => o.value === line.source);
                   const isRepair = line.source.startsWith("REWORK:");
+                  /*
+                   * Working the castings the furnace rejected, rather than the
+                   * station's own queue. Nothing here can pass: these pieces
+                   * were turned down before the bench saw them, and the work
+                   * is what makes them meltable.
+                   */
+                  const isRejectPile = line.source.startsWith("REJECT:");
                   // However many are in whichever queue this draws from
                   // Edit-aware: includes what this entry already took
                   const waiting = chosen?.available ?? 0;
@@ -1373,6 +1462,27 @@ export default function FettlingPage() {
                         </div>
                       )}
 
+                      {/* What this pile is, in a sentence. Two trays of the
+                          same part stand at a decoring bench and they are not
+                          interchangeable: one is going down the route, the
+                          other is going to the furnace. Which one was worked
+                          decides where the pieces go, so it is worth stating
+                          rather than leaving to the queue dropdown's label. */}
+                      {isRejectPile && (
+                        <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5">
+                          <p className="text-xs font-medium text-amber-900">
+                            These castings were rejected at the furnace
+                          </p>
+                          <p className="mt-1 text-xs text-amber-800">
+                            They still have their cores in them, so they cannot
+                            be melted until they are decored. None of them
+                            rejoins the route - once decored they go to the
+                            melt, or to the repair bench if a weld can save
+                            one.
+                          </p>
+                        </div>
+                      )}
+
                       {/* Which queue this work draws from. Repair work comes
                           off another station's reject pile, not this one's
                           queue, so it has to be named rather than assumed. */}
@@ -1396,9 +1506,13 @@ export default function FettlingPage() {
                         </div>
                       )}
 
-                      <div className="grid grid-cols-3 gap-3">
+                      <div
+                        className={`grid gap-3 ${
+                          isRejectPile ? "grid-cols-2" : "grid-cols-3"
+                        }`}
+                      >
                         <Input
-                          label="Done"
+                          label={isRejectPile ? "Decored" : "Done"}
                           type="number"
                           min="0"
                           placeholder="0"
@@ -1416,29 +1530,92 @@ export default function FettlingPage() {
                             })
                           }
                         />
+                        {/*
+                          * A reject pile has nothing to judge and nothing to
+                          * accept. Every casting in it was turned down at the
+                          * furnace, so "rejected" is the same number as
+                          * "decored" - shown, not asked for, and an Accepted
+                          * box of 0 beside it would read as a day's failure
+                          * rather than a day's work.
+                          */}
+                        {isRejectPile ? (
+                          <div>
+                            <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
+                              Already rejected
+                            </span>
+                            <div className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--muted)] px-3 font-semibold text-amber-700">
+                              {done.toLocaleString("en-IN")}
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <Input
+                              label="Rejected"
+                              type="number"
+                              min="0"
+                              placeholder="0"
+                              error={over ? "Over parts done" : undefined}
+                              value={line.partsRejected}
+                              onChange={(e) =>
+                                updateLine(line.key, {
+                                  partsRejected: e.target.value,
+                                })
+                              }
+                            />
+                            {/* Accepted is shown, never typed - it is the
+                                difference, so it cannot be entered wrong */}
+                            <div>
+                              <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
+                                Accepted
+                              </span>
+                              <div className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--muted)] px-3 font-semibold text-green-700">
+                                {Math.max(0, done - rej).toLocaleString("en-IN")}
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      {/*
+                        * The runner & riser cut off this part's castings.
+                        *
+                        * It used to be asked for when a production batch was
+                        * closed, which asked the furnace for a weight that
+                        * does not exist yet - the runner is still attached to
+                        * the casting until it is cut, here. The alloy comes
+                        * from the part, so it is per line: a day covering an
+                        * LM6 part and an LM9 part feeds two different stock
+                        * lines.
+                        *
+                        * Always optional. Most benches cut no risers, and the
+                        * one that does may still have a job that produced
+                        * none. Nothing is filled in - this is a weight off a
+                        * scale, and a calculated figure booked as a weighed
+                        * one is stock the plant does not have.
+                        */}
+                      <div className="mt-3 max-w-xs">
                         <Input
-                          label="Rejected"
+                          label={`Runner & riser cut off (${WEIGHT_UNIT})`}
                           type="number"
                           min="0"
-                          placeholder="0"
-                          error={over ? "Over parts done" : undefined}
-                          value={line.partsRejected}
+                          step="any"
+                          placeholder="Leave blank if none"
+                          value={line.runnerRaiserWeight}
                           onChange={(e) =>
                             updateLine(line.key, {
-                              partsRejected: e.target.value,
+                              runnerRaiserWeight: e.target.value,
                             })
                           }
                         />
-                        {/* Accepted is shown, never typed - it is the
-                            difference, so it cannot be entered wrong */}
-                        <div>
-                          <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
-                            Accepted
-                          </span>
-                          <div className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--muted)] px-3 font-semibold text-green-700">
-                            {Math.max(0, done - rej).toLocaleString("en-IN")}
-                          </div>
-                        </div>
+                        {parseWeightInput(line.runnerRaiserWeight) > 0 && (
+                          <p className="mt-1.5 text-xs text-amber-700">
+                            Adding{" "}
+                            {formatWeight(
+                              parseWeightInput(line.runnerRaiserWeight)
+                            )}{" "}
+                            to runner &amp; riser stock
+                          </p>
+                        )}
                       </div>
 
                       {/* Rejected does not have to mean melted: a weld can

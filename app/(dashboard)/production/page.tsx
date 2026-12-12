@@ -104,7 +104,8 @@ const MODAL_COPY: Record<
   },
   complete: {
     title: "Complete Batch",
-    description: "Weigh the scrap this batch produced and close it.",
+    description:
+      "Weigh the metal that never reached a mould and close this heat. The runner & riser is weighed in the fettling shop, at riser cutting.",
     action: "Complete Batch",
   },
 };
@@ -130,7 +131,6 @@ function newChargeLine(gradeId = "", form: MaterialForm = "INGOT"): ChargeLineDr
   return { key: `charge-${chargeLineCounter}`, gradeId, form, weight: "" };
 }
 import type { AluminumType, UserRole } from "@/types";
-import { canCloseBatch } from "@/lib/permissions";
 import { rejectsJudgedInFettling } from "@/lib/parts";
 import {
   MAX_OPEN_BATCHES_PER_FURNACE,
@@ -296,6 +296,8 @@ interface ProductionRecord {
   rejectedParts: number;
   runnerRaiserScrap: number;
   spillageScrap: number;
+  /** Metal poured into pigs. Same stock line as spillage, counted apart. */
+  piggingScrap: number;
   rejectedPartScrap: number;
   totalScrap: number;
   efficiency: number;
@@ -335,6 +337,7 @@ interface DetailDraft {
   }>;
   runnerRaiserScrap: string;
   spillageScrap: string;
+  piggingScrap: string;
   rejectedPartScrap: string;
   metalRemaining: string;
   items: Array<{
@@ -388,6 +391,7 @@ function draftFromRecord(record: ProductionRecord): DetailDraft {
     })),
     runnerRaiserScrap: weightToInput(record.runnerRaiserScrap),
     spillageScrap: weightToInput(record.spillageScrap),
+    piggingScrap: weightToInput(record.piggingScrap),
     rejectedPartScrap: weightToInput(record.rejectedPartScrap),
     metalRemaining: weightToInput(record.metalRemaining ?? 0),
     items: record.items.map((item) => ({
@@ -476,6 +480,7 @@ export default function ProductionPage() {
     densityVacuum: "",
     runnerRaiserScrap: "",
     spillageScrap: "",
+    piggingScrap: "",
     rejectedPartScrap: "",
     metalRemaining: "",
     notes: "",
@@ -715,12 +720,6 @@ export default function ProductionPage() {
   }));
 
   const isAdmin = role === "ADMIN";
-  /*
-   * Who may weigh the scrap and close the heat: the fettling shop, and the
-   * admin. The production manager runs the furnace and counts the castings,
-   * but the runners are cut and weighed downstairs - see canCloseBatch.
-   */
-  const canClose = role ? canCloseBatch({ role }) : false;
   // An amendment is not a stage - it is the whole batch at once, so every
   // section shows and the admin can correct whichever part is wrong
   const showCharge = batchModal === "create" || batchModal === "amend";
@@ -1028,6 +1027,7 @@ export default function ProductionPage() {
       densityVacuum: "",
       runnerRaiserScrap: "",
       spillageScrap: "",
+      piggingScrap: "",
       rejectedPartScrap: "",
       metalRemaining: "",
       notes: "",
@@ -1079,6 +1079,7 @@ export default function ProductionPage() {
             { header: "LM25 (kg)", value: (r) => weightForExport(r.aluminumUsedLM25), width: 12 },
             { header: "Runner & Raiser (kg)", value: (r) => weightForExport(r.runnerRaiserScrap), width: 18 },
             { header: "Spillage (kg)", value: (r) => weightForExport(r.spillageScrap) },
+            { header: "Pigging (kg)", value: (r) => weightForExport(r.piggingScrap) },
             { header: "Rejected Part (kg)", value: (r) => weightForExport(r.rejectedPartScrap), width: 18 },
             { header: "Total Scrap (kg)", value: (r) => weightForExport(r.totalScrap), width: 16 },
             { header: "Scrap Re-melted (kg)", value: (r) => weightForExport(r.totalScrapUsed), width: 20 },
@@ -1211,10 +1212,11 @@ export default function ProductionPage() {
    * Who weighs the rejected castings in this heat.
    *
    * A decored part cannot be judged until the core sand is knocked out, so its
-   * rejects are found - and weighed - in the fettling shop, and the figure
-   * arrives when the batch is closed. Nothing decored in the heat means the
+   * rejects are found - and weighed - in the FETTLING SHOP, as they are
+   * decored, and the weight goes on the fettling sheet. This screen does not
+   * ask for it at all in that case. Nothing decored in the heat means the
    * castings were judged at the furnace as they came off, so the weight is
-   * asked for with the castings count instead.
+   * asked for here, with the castings count.
    *
    * One figure covers the whole batch, so a single decored part makes it the
    * shop's: the rest of the heat cannot be complete before they have seen it.
@@ -1228,23 +1230,32 @@ export default function ProductionPage() {
   }, [partLines, parts]);
 
   /**
-   * The stage that asks for the rejected-part weight, for this batch.
-   * The other stage shows the figure without letting anyone type over it.
+   * Whether this screen is the one that collects the rejected-part weight -
+   * which decides whether a figure may be filled in for the operator.
+   *
+   * The castings stage of a heat with no decoring in it, and an amendment,
+   * where the admin holds the whole batch on one screen.
    */
-  const rejectedWeightHere = rejectsInFettling ? showScrap : showParts;
-  /*
-   * Amending is one screen holding the whole batch, so the admin keeps the
-   * field where it has always been rather than having it move about. That also
-   * keeps it from being drawn twice: amending shows both halves at once.
-   */
+  const rejectedWeightHere = (showParts && !rejectsInFettling) || isAmending;
   /** Castings that did not pass, across the batch - for the wording only. */
   const rejectedCount = partLines.reduce((sum, line) => {
     const qty = parseInt(line.quantityProduced) || 0;
     const good = parseInt(line.goodParts) || 0;
     return sum + Math.max(0, qty - good);
   }, 0);
+  /** The castings stage asks for it when nothing in the heat is decored. */
   const rejectedAtCastings = showParts && !rejectsInFettling && !isAmending;
-  const rejectedAtClosing = showScrap && (rejectsInFettling || isAmending);
+  /*
+   * The closing stage never asks for it any more.
+   *
+   * It used to, for a decored heat. But the shop does not find those rejects
+   * at the moment a batch happens to be closed - it finds them one tray at a
+   * time, as the castings are decored - so the weight belongs on the fettling
+   * sheet, line by line, and not on a single box here. Amending is the one
+   * exception: that is an admin correcting a stored figure, whatever desk
+   * originally produced it.
+   */
+  const rejectedAtClosing = isAmending;
 
   /**
    * The charge this batch had to work with, and what should be left of it.
@@ -1344,23 +1355,23 @@ export default function ProductionPage() {
        * poured, and the castings' own weight is a floor for that even when the
        * gating was never measured. So it fills itself in either way.
        */
-      // The rejected castings are weighed at the closing stage, so that
-      // figure fills in there
       /*
-       * Runner & raiser is deliberately NOT filled in.
+       * Runner & raiser is not filled in, and is no longer even asked for.
        *
-       * It used to be, from the parts' gating weights - and the figure that
-       * appeared was the figure that got saved, because nobody retypes a field
-       * that already looks answered. The gating is weighed on the bench scale,
-       * and a calculation booked as a weighed figure is how a batch ends up
-       * holding scrap it never made. The suggestion still shows under the
-       * field; the operator types what the scale said. Closing the batch asks
-       * for an explicit entry, and 0 is a perfectly good answer - a heat with
-       * no rejects can genuinely produce no runner scrap.
+       * It used to be calculated from the parts' gating weights - and the
+       * figure that appeared was the figure that got saved, because nobody
+       * retypes a field that already looks answered, which is how a batch ends
+       * up holding scrap it never made. It is now weighed where it is cut, in
+       * the fettling shop, per part line at riser cutting.
+       *
+       * Spillage and pigging are not filled in either: nothing on the castings
+       * can tell you how much metal never reached a mould. The field carries a
+       * ceiling instead - the metal still unaccounted for - which is guidance,
+       * not an entry.
        */
-      // Keyed to the stage that ASKS for it, not to the closing stage: for a
-      // heat with no decoring that is the castings stage, and filling it in
-      // there is the whole point of moving the field
+      // Only on the screen that asks for it: the castings stage of a heat with
+      // no decoring, or an amendment. A decored heat's rejects are weighed in
+      // the fettling shop and never pass through this form.
       ...(rejectedWeightHere && expectedFromParts.known
         ? {
             rejectedPartScrap: manualScrap.has("rejectedPartScrap")
@@ -1561,53 +1572,30 @@ export default function ProductionPage() {
   const handleCompleteBatch = async () => {
     if (!editingRecord) return;
 
-    /*
-     * Weighing the scrap is the fettling shop's entry, so closing the heat is
-     * theirs. The API enforces this; saying it here means the person reads a
-     * sentence instead of watching a request fail.
-     */
-    if (!canClose) {
-      setError(
-        "The fettling shop weighs the runner & raiser scrap and closes the batch"
-      );
-      return;
-    }
-
-    /*
-     * The one figure this stage exists to collect has to be entered, not
-     * inherited from a blank. Nothing is filled in for the operator any more,
-     * so an untouched field means "not weighed yet" rather than "none" - and
-     * those two have to be told apart, because closing the batch books this
-     * weight into scrap stock.
-     *
-     * Zero IS an answer, and a common one: a heat with no rejected castings
-     * can leave no runner scrap worth weighing. So this tests for an empty
-     * box, never for a small number.
-     */
-    if (formData.runnerRaiserScrap.trim() === "") {
-      setError(
-        "Enter the runner & raiser scrap this batch produced - type 0 if there was none"
-      );
-      return;
-    }
-
     await submitBatch(`/api/production/${editingRecord.id}`, "PATCH", {
       // The castings were counted at the previous stage and are not on screen,
       // so they are left out and the batch keeps what it already holds
       stage: "complete",
-      runnerRaiserScrap: parseWeightInput(formData.runnerRaiserScrap),
-      spillageScrap: parseWeightInput(formData.spillageScrap),
       /*
-       * Only for a decored heat, where the rejects were found down here. For
-       * any other, the figure was weighed at the furnace with the castings and
-       * is shown read-only - leaving it out means the batch keeps it rather
-       * than this screen restating a number it did not collect.
+       * Spillage and pigging: the two figures this stage exists to collect.
+       *
+       * Both are metal that never reached a mould and both land on the same
+       * spillage stock line - they are asked for separately because the
+       * foundry counts them separately, one being waste and the other a
+       * decision about surplus metal.
        */
-      ...(rejectsInFettling
-        ? { rejectedPartScrap: parseWeightInput(formData.rejectedPartScrap) }
-        : {}),
-      // Not sent: the figure was set with the castings and is not on this
-      // screen, so the batch keeps what it already holds
+      spillageScrap: parseWeightInput(formData.spillageScrap),
+      piggingScrap: parseWeightInput(formData.piggingScrap),
+      /*
+       * Two figures are deliberately NOT sent from here.
+       *
+       * The runner & riser is cut off in the fettling shop and weighed there,
+       * per part, at riser cutting. The rejected-part weight is the fettling
+       * shop's too whenever the heat is decored, and was weighed at the
+       * furnace with the castings when it is not. Either way this screen did
+       * not collect them, so it does not restate them - the batch keeps what
+       * it holds, and the server refuses a change sent from the wrong desk.
+       */
       notes: formData.notes,
     });
   };
@@ -1824,6 +1812,7 @@ export default function ProductionPage() {
   const detailScrapTotal = detailDraft
     ? parseWeightInput(detailDraft.runnerRaiserScrap) +
       parseWeightInput(detailDraft.spillageScrap) +
+      parseWeightInput(detailDraft.piggingScrap) +
       parseWeightInput(detailDraft.rejectedPartScrap)
     : 0;
   const detailScrapUsedTotal = (detailDraft?.charges ?? [])
@@ -1965,6 +1954,7 @@ export default function ProductionPage() {
           })),
           runnerRaiserScrap: parseWeightInput(detailDraft.runnerRaiserScrap),
           spillageScrap: parseWeightInput(detailDraft.spillageScrap),
+          piggingScrap: parseWeightInput(detailDraft.piggingScrap),
           rejectedPartScrap: parseWeightInput(detailDraft.rejectedPartScrap),
           metalRemaining: heel,
           densityAtmospheric: detailDraft.densityAtmospheric || undefined,
@@ -2049,12 +2039,6 @@ export default function ProductionPage() {
     record: ProductionRecord,
     stage: "melt" | "parts" | "complete" | "amend"
   ) => {
-    // The button is already disabled for anyone who may not close a heat.
-    // This is here for the page that was left open while the role changed -
-    // the API refuses it either way, and a dialog that cannot be submitted is
-    // worse than one that never opened.
-    if (stage === "complete" && !canClose) return;
-
     setEditingRecord(record);
     setError("");
 
@@ -2133,6 +2117,7 @@ export default function ProductionPage() {
         ? {
             runnerRaiserScrap: kg(record.runnerRaiserScrap),
             spillageScrap: kg(record.spillageScrap),
+            piggingScrap: kg(record.piggingScrap),
             rejectedPartScrap: kg(record.rejectedPartScrap),
             /*
              * The metal left in the furnace, as recorded.
@@ -2158,9 +2143,9 @@ export default function ProductionPage() {
     if (wantsOutput) {
       // A figure already on the record stands as entered - reopening a batch
       // must not silently restate what somebody wrote down
-      // Runner & raiser is not in here: it is never filled in, so there is
-      // nothing to protect it from. It seeds from the record above and is
-      // otherwise the operator's to type.
+      // Runner & raiser is not in here: nothing fills it in, and nothing on
+      // this screen asks for it - the fettling sheet carries it now. It seeds
+      // from the record above so an amendment can still correct a stored one.
       if (record.rejectedPartScrap > 0) recorded.add("rejectedPartScrap");
       /*
        * What is left in the furnace is NOT seeded, on purpose.
@@ -2257,6 +2242,7 @@ export default function ProductionPage() {
       })),
       runnerRaiserScrap: parseWeightInput(formData.runnerRaiserScrap),
       spillageScrap: parseWeightInput(formData.spillageScrap),
+      piggingScrap: parseWeightInput(formData.piggingScrap),
       rejectedPartScrap: parseWeightInput(formData.rejectedPartScrap),
       metalRemaining: parseWeightInput(formData.metalRemaining),
       notes: formData.notes,
@@ -2650,26 +2636,18 @@ export default function ProductionPage() {
                               >
                                 <Package className="h-4 w-4" />
                               </Button>
-                              {/* Stage 3 belongs to the fettling shop: the
-                                  runners come off the castings and go on
-                                  their bench scale, so they record the weight
-                                  and close the heat. Everyone else sees how
-                                  far the batch has got without being able to
-                                  put a figure in. */}
                               <Button
                                 variant="ghost"
                                 size="icon"
-                                disabled={record.items.length === 0 || !canClose}
+                                disabled={record.items.length === 0}
                                 title={
-                                  !canClose
-                                    ? "The fettling shop weighs the scrap and closes this batch"
-                                    : record.items.length === 0
+                                  record.items.length === 0
                                     ? "Count the castings first"
-                                    : "3. Weigh the scrap and close this batch"
+                                    : "3. Weigh the spillage and close this batch"
                                 }
                                 onClick={() => openStage(record, "complete")}
                                 className={
-                                  record.items.length > 0 && canClose
+                                  record.items.length > 0
                                     ? "text-green-700 hover:text-green-800"
                                     : undefined
                                 }
@@ -3659,27 +3637,40 @@ export default function ProductionPage() {
               Scrap Generated ({WEIGHT_UNIT})
             </h4>
             <div className="grid grid-cols-3 gap-4 items-start">
-              <div>
-                <Input
-                  label="Runner & Raiser"
-                  type="number"
-                  min="0"
-                  step="any"
-                  placeholder="Weight in kg"
-                  value={formData.runnerRaiserScrap}
-                  onChange={(e) =>
-                    setFormData({ ...formData, runnerRaiserScrap: e.target.value })
-                  }
-                  className="h-12"
-                />
-                {/* Guidance, never an entry - see the autofill effect above */}
-                {expectedFromParts.known && (
-                  <p className="mt-1.5 text-xs font-medium text-amber-600">
-                    These parts should give about{" "}
-                    {formatWeight(expectedFromParts.runnerRaiser)}
+              {/*
+                * The runner & raiser is NOT here.
+                *
+                * It is still attached to the castings when a heat closes - it
+                * comes off at riser cutting, in the fettling shop, and goes on
+                * their scale. Asking for it here asked the furnace for a
+                * weight that does not exist yet, so it was estimated from the
+                * drawing or left at nothing. It is entered on the fettling
+                * sheet now, per part line.
+                *
+                * An admin amending a batch still sees it, because every heat
+                * closed before the change carries a real figure and the stock
+                * it booked has to stay correctable.
+                */}
+              {isAmending && (
+                <div>
+                  <Input
+                    label="Runner & Raiser"
+                    type="number"
+                    min="0"
+                    step="any"
+                    placeholder="Weight in kg"
+                    value={formData.runnerRaiserScrap}
+                    onChange={(e) =>
+                      setFormData({ ...formData, runnerRaiserScrap: e.target.value })
+                    }
+                    className="h-12"
+                  />
+                  <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
+                    Weighed in the fettling shop at riser cutting. Shown here
+                    only so a stored figure can be corrected.
                   </p>
-                )}
-              </div>
+                </div>
+              )}
               <div>
                 <Input
                   label="Spillage"
@@ -3695,7 +3686,7 @@ export default function ProductionPage() {
                 />
                 {/* The one scrap figure the castings cannot give: spillage is
                     metal that never reached a mould. What is left unaccounted
-                    is the most it can be. */}
+                    is the most it and pigging can be between them. */}
                 {expectedFromParts.known && completionCharge > 0 && (
                   <p className="mt-1.5 text-xs font-medium text-amber-600">
                     At most{" "}
@@ -3704,7 +3695,8 @@ export default function ProductionPage() {
                         0,
                         completionCharge -
                           expectedFromParts.poured -
-                          parseWeightInput(formData.metalRemaining)
+                          parseWeightInput(formData.metalRemaining) -
+                          parseWeightInput(formData.piggingScrap)
                       )
                     )}{" "}
                     of metal is not accounted for yet
@@ -3712,11 +3704,38 @@ export default function ProductionPage() {
                 )}
               </div>
               {/*
-                * The rejected castings are the fettling shop's to weigh only
-                * when this heat was decored - the sand has to come out before
-                * anyone can judge them. Otherwise they were judged at the
-                * furnace and the figure came in with the castings count, so it
-                * is shown here as a fact rather than a field.
+                * Pigging, beside spillage because it is the same stock line
+                * and the same question - metal that never reached a mould.
+                * Kept apart because the two are not the same thing: spillage
+                * is spilt, pigging is surplus metal deliberately poured into
+                * pigs, and a foundry that cannot tell them apart cannot tell
+                * waste from a decision.
+                */}
+              <div>
+                <Input
+                  label="Pigging"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="Weight in kg"
+                  value={formData.piggingScrap}
+                  onChange={(e) =>
+                    setFormData({ ...formData, piggingScrap: e.target.value })
+                  }
+                  className="h-12"
+                />
+                <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
+                  Goes into spillage stock with the figure beside it
+                </p>
+              </div>
+              {/*
+                * The rejected castings, as a fact rather than a field.
+                *
+                * Neither figure is this screen's to collect. A decored heat's
+                * rejects are weighed in the fettling shop as they are decored,
+                * tray by tray, and arrive on the fettling sheet; anything else
+                * was judged at the furnace and came in with the castings
+                * count. Only an amendment puts a box here.
                 */}
               {rejectedAtClosing ? (
                 <div>
@@ -3753,8 +3772,9 @@ export default function ProductionPage() {
                     {formatWeight(parseWeightInput(formData.rejectedPartScrap))}
                   </div>
                   <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
-                    Weighed at the furnace with the castings - nothing in this
-                    heat is decored
+                    {rejectsInFettling
+                      ? "Weighed in the fettling shop as the rejected castings are decored - it goes on the fettling sheet, not here"
+                      : "Weighed at the furnace with the castings - nothing in this heat is decored"}
                   </p>
                 </div>
               )}
@@ -4283,9 +4303,13 @@ export default function ProductionPage() {
               field: "runnerRaiserScrap",
             },
             {
-              label: "Spillage",
+              // One stock line for the two figures - pigging has no line of
+              // its own, which is the point of folding it in here rather than
+              // adding a row that would never reconcile against inventory.
+              label:
+                selectedRecord.piggingScrap > 0 ? "Spillage + pigging" : "Spillage",
               used: selectedRecord.spillageScrapUsed,
-              made: selectedRecord.spillageScrap,
+              made: selectedRecord.spillageScrap + selectedRecord.piggingScrap,
               field: "spillageScrap",
             },
             {
@@ -4661,11 +4685,13 @@ export default function ProductionPage() {
                           {formatWeight(scrapOut)}
                         </span>
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-3">
+                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                         {(
                           [
                             ["runnerRaiserScrap", "Runner & raiser"],
                             ["spillageScrap", "Spillage"],
+                            // Its own box, the same stock line as spillage
+                            ["piggingScrap", "Pigging"],
                             ["rejectedPartScrap", "Rejected parts"],
                           ] as const
                         ).map(([field, label]) => (
