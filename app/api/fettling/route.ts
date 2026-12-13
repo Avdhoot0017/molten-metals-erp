@@ -254,8 +254,47 @@ export async function normaliseItems(
     } as NormalisedItem & { source: string | null; returnTo: string | null });
   }
 
+  /*
+   * The runner & riser comes off at ONE bench, and only that sheet may carry a
+   * weight.
+   *
+   * Checked here rather than only on the screen because this figure goes
+   * straight into runner & riser stock: a weight against a bench that removes
+   * no gating is metal in stock that no casting produced, and the screen is
+   * not the only way in. A zero is let through - it says nothing came off,
+   * which is true at every bench.
+   */
+  if (items.some((i) => (i.runnerRaiserWeight ?? 0) > 0)) {
+    const process = await prisma.activityType.findUnique({
+      where: { id: activityTypeId },
+      select: { name: true, cutsRunnerRaiser: true },
+    });
+    if (process && !process.cutsRunnerRaiser) {
+      const cutter = await prisma.activityType.findFirst({
+        where: { cutsRunnerRaiser: true, isActive: true },
+        select: { name: true },
+      });
+      return {
+        ok: false,
+        error: cutter
+          ? `The runner & riser is cut off at ${cutter.name}, so it is weighed on that sheet - not on ${process.name}`
+          : `${process.name} does not cut the runner & riser off. Tick the process that does in Settings before entering a weight.`,
+      };
+    }
+  }
+
+  /*
+   * The parts named by the lines, counted ONCE each.
+   *
+   * A part appears on a sheet once per queue, so a day spent decoring a part's
+   * good castings and its rejected ones is two lines naming one part. Checking
+   * the row count against the parts found made that look like a part that does
+   * not exist - "Part not found" for a part sitting right there on the list -
+   * and there was no way to record the two piles in one entry.
+   */
+  const wantedPartIds = [...new Set(items.map((i) => i.partId))];
   const known = await prisma.part.findMany({
-    where: { id: { in: items.map((i) => i.partId) } },
+    where: { id: { in: wantedPartIds } },
     select: {
       id: true,
       partCode: true,
@@ -267,7 +306,7 @@ export async function normaliseItems(
       },
     },
   });
-  if (known.length !== items.length) {
+  if (known.length !== wantedPartIds.length) {
     return { ok: false, error: "Part not found" };
   }
 

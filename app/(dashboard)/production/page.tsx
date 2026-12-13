@@ -28,6 +28,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { SearchSelect } from "@/components/ui/search-select";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -714,9 +715,19 @@ export default function ProductionPage() {
   }, [fetchRecords]);
 
 
+  /*
+   * The parts a heat can be recorded against.
+   *
+   * The code is on the label as well as the name, because that is what the
+   * shop reads off the drawing and what the lines below are headed with - a
+   * list showing only names meant the code had to be translated in somebody's
+   * head. It is in `keywords` too, so the search looks at the code and the
+   * name whatever the label happens to show.
+   */
   const partOptions = parts.map((part) => ({
     value: part.id,
-    label: `${part.name} (${formatWeight(part.weightPerPiece)}/pc)`,
+    label: `${part.partCode} - ${part.name} (${formatWeight(part.weightPerPiece)}/pc)`,
+    keywords: `${part.partCode} ${part.name}`,
   }));
 
   const isAdmin = role === "ADMIN";
@@ -1256,6 +1267,39 @@ export default function ProductionPage() {
    * originally produced it.
    */
   const rejectedAtClosing = isAmending;
+  /**
+   * Whether the closing screen shows the rejected weight back as a fact.
+   *
+   * Only when there IS one. A heat judged at the furnace carries the figure
+   * the castings stage took, and repeating it while the batch is closed is
+   * worth the space - it is part of what the manager is signing off. A decored
+   * heat has nothing yet: the shop weighs those rejects tray by tray as they
+   * are decored, so the box could only ever read "0 kg" here, which reads as
+   * "no rejects" rather than "not counted yet". An empty box that cannot be
+   * filled in is worse than no box, so it is left out and the absence is said
+   * in one line instead.
+   */
+  const rejectedShownAtClosing =
+    !rejectedAtClosing && parseWeightInput(formData.rejectedPartScrap) > 0;
+  /**
+   * How many boxes the closing screen's scrap row holds, so it can be laid out
+   * without a gap where a hidden one used to be.
+   */
+  /**
+   * The furnace's leftover as it stands before this screen's pigging.
+   *
+   * The stored figure is net of the pigging stored with it, so the pigging
+   * already taken out is added back - exactly as the server does it, so the
+   * number under the box is the number that will be saved.
+   */
+  const heelBeforePigging = editingRecord
+    ? (editingRecord.metalRemaining ?? 0) + editingRecord.piggingScrap
+    : 0;
+  /** What will be left in the bhatti once this pigging is taken out. */
+  const heelAfterPigging =
+    heelBeforePigging - parseWeightInput(formData.piggingScrap);
+  const closingScrapBoxes =
+    2 + (isAmending ? 1 : 0) + (rejectedAtClosing || rejectedShownAtClosing ? 1 : 0);
 
   /**
    * The charge this batch had to work with, and what should be left of it.
@@ -2101,10 +2145,26 @@ export default function ProductionPage() {
 
     setFormData((f) => ({
       ...f,
+      /*
+       * The alloy this heat is declared to come out as, on EVERY stage.
+       *
+       * It used to be carried only when the whole batch was being amended,
+       * because that is the only stage with a grade picker on it. But the
+       * assay grid is built from this grade's element limits - so opening the
+       * melt stage of an LM9 heat found it blank, fell back to the LM6 grid,
+       * headed the panel "Chemical Composition - LM6" and judged every reading
+       * against LM6's limits. LM9 allows Mg up to 0.6 where LM6 allows 0.1: a
+       * sound heat was being flagged, and the banner that exists to say "no
+       * limits are set for this alloy" could not fire either, because it is
+       * drawn only when the grade is known.
+       *
+       * The record knows its grade at every stage, so it is read from the
+       * record every time and the picker (amend only) edits that same value.
+       */
+      resultGradeId: record.resultGrade?.id ?? f.resultGradeId,
       ...(wantsCharge
         ? {
             furnaceId: record.furnace?.id ?? "",
-            resultGradeId: record.resultGrade?.id ?? "",
           }
         : {}),
       ...(wantsMelt
@@ -2743,16 +2803,29 @@ export default function ProductionPage() {
 
             <div className="flex items-end gap-3">
               <div className="flex-1">
-                <Select
+                {/*
+                  * Typed into rather than scrolled.
+                  *
+                  * A native drop-down cannot be searched, so finding one part
+                  * among a few hundred meant scrolling a list with the mouse
+                  * while the operator already knew the code. Nothing is
+                  * accepted that was not chosen from the list, so a mistyped
+                  * code still cannot become a part.
+                  */}
+                <SearchSelect
                   label="Add a part"
                   options={availablePartOptions}
                   value={partToAdd}
-                  onChange={addPartLine}
+                  onChange={(value) => {
+                    if (value) addPartLine(value);
+                  }}
                   placeholder={
                     availablePartOptions.length === 0
                       ? "All parts added"
-                      : "Choose a part to add"
+                      : "Search by part code or name"
                   }
+                  noOptionsMessage="All parts added"
+                  emptyMessage="No part matches that code or name"
                   className="h-12"
                 />
               </div>
@@ -3636,7 +3709,15 @@ export default function ProductionPage() {
               <Recycle className="h-4 w-4 text-[var(--primary)]" />
               Scrap Generated ({WEIGHT_UNIT})
             </h4>
-            <div className="grid grid-cols-3 gap-4 items-start">
+            <div
+              className={`grid grid-cols-1 gap-4 items-start sm:grid-cols-2 ${
+                closingScrapBoxes >= 4
+                  ? "lg:grid-cols-4"
+                  : closingScrapBoxes === 3
+                  ? "lg:grid-cols-3"
+                  : "lg:grid-cols-2"
+              }`}
+            >
               {/*
                 * The runner & raiser is NOT here.
                 *
@@ -3684,9 +3765,17 @@ export default function ProductionPage() {
                   }
                   className="h-12"
                 />
-                {/* The one scrap figure the castings cannot give: spillage is
-                    metal that never reached a mould. What is left unaccounted
-                    is the most it and pigging can be between them. */}
+                {/*
+                  * The one scrap figure the castings cannot give: spillage is
+                  * metal that never reached a mould, so what is left over from
+                  * the charge is the most it can be.
+                  *
+                  * Pigging is NOT subtracted here. It used to be, back when it
+                  * stood beside the leftover rather than coming out of it -
+                  * now that it is taken out of the furnace figure, taking it
+                  * off again would count the same metal twice and understate
+                  * how much is still unexplained.
+                  */}
                 {expectedFromParts.known && completionCharge > 0 && (
                   <p className="mt-1.5 text-xs font-medium text-amber-600">
                     At most{" "}
@@ -3695,8 +3784,10 @@ export default function ProductionPage() {
                         0,
                         completionCharge -
                           expectedFromParts.poured -
-                          parseWeightInput(formData.metalRemaining) -
-                          parseWeightInput(formData.piggingScrap)
+                          (isAmending
+                            ? parseWeightInput(formData.metalRemaining) +
+                              parseWeightInput(formData.piggingScrap)
+                            : heelBeforePigging)
                       )
                     )}{" "}
                     of metal is not accounted for yet
@@ -3727,6 +3818,29 @@ export default function ProductionPage() {
                 <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
                   Goes into spillage stock with the figure beside it
                 </p>
+                {/*
+                  * Pigged metal leaves the furnace, so the leftover goes down
+                  * by the same amount - said here because the leftover is not
+                  * on this screen, and the next heat is charged with it.
+                  */}
+                {isAmending && (
+                  <p className="mt-1.5 text-xs text-amber-600">
+                    Amending types both figures, so take this out of the metal
+                    left in the furnace yourself - it is not subtracted for you
+                    here.
+                  </p>
+                )}
+                {!isAmending && heelBeforePigging > 0 && (
+                  <p
+                    className={`mt-1.5 text-xs font-medium ${
+                      heelAfterPigging < 0 ? "text-[var(--error)]" : "text-amber-600"
+                    }`}
+                  >
+                    {heelAfterPigging < 0
+                      ? `Only ${formatWeight(heelBeforePigging)} is left in the furnace to pig out`
+                      : `Taken out of the ${formatWeight(heelBeforePigging)} left in the furnace - ${formatWeight(heelAfterPigging)} stays in it for the next heat`}
+                  </p>
+                )}
               </div>
               {/*
                 * The rejected castings, as a fact rather than a field.
@@ -3735,7 +3849,8 @@ export default function ProductionPage() {
                 * rejects are weighed in the fettling shop as they are decored,
                 * tray by tray, and arrive on the fettling sheet; anything else
                 * was judged at the furnace and came in with the castings
-                * count. Only an amendment puts a box here.
+                * count. Only an amendment puts a box here - and with no figure
+                * to show, nothing is drawn at all.
                 */}
               {rejectedAtClosing ? (
                 <div>
@@ -3763,7 +3878,7 @@ export default function ProductionPage() {
                     </p>
                   )}
                 </div>
-              ) : (
+              ) : rejectedShownAtClosing ? (
                 <div>
                   <p className="mb-1.5 text-sm font-medium text-[var(--foreground)]">
                     Rejected Part Scrap
@@ -3772,13 +3887,19 @@ export default function ProductionPage() {
                     {formatWeight(parseWeightInput(formData.rejectedPartScrap))}
                   </div>
                   <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
-                    {rejectsInFettling
-                      ? "Weighed in the fettling shop as the rejected castings are decored - it goes on the fettling sheet, not here"
-                      : "Weighed at the furnace with the castings - nothing in this heat is decored"}
+                    Weighed at the furnace with the castings
                   </p>
                 </div>
-              )}
+              ) : null}
             </div>
+            {/* Why there is no rejected-scrap box: an absence is worth one
+                line, so nobody goes looking for the field. */}
+            {!rejectedAtClosing && !rejectedShownAtClosing && rejectsInFettling && (
+              <p className="mt-3 text-xs text-[var(--muted-foreground)]">
+                Rejected castings are weighed in the fettling shop as they are
+                decored, so that weight goes on the fettling sheet.
+              </p>
+            )}
           </div>
 
 

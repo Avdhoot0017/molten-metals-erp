@@ -1177,15 +1177,44 @@ async function completeBatch(
     metalRemaining !== undefined &&
     metalRemaining !== null &&
     metalRemaining !== "";
+  /*
+   * What was in the furnace before any of it was pigged.
+   *
+   * The stored leftover is always NET of the pigging stored with it, so the
+   * pigging already taken out is added back before the new figure is taken
+   * off. That is what makes this safe to run twice: closing a batch again, or
+   * correcting the pigging, lands on the same answer instead of eating into
+   * the leftover each time.
+   */
+  const heelBeforePigging =
+    (record.metalRemaining ?? suggestedHeel(charge, output.poured)) +
+    record.piggingScrap;
+  /*
+   * Pigging comes OUT of the furnace.
+   *
+   * Surplus metal ladled out and cast into pigs is metal that was in the
+   * bhatti a moment ago and is now on the floor as stock - so it cannot still
+   * be in the bhatti. It was being counted in both places: booked into
+   * spillage stock AND left standing as the leftover, which the next heat is
+   * charged with. 100 kg left with 50 kg pigged became 50 kg of stock and a
+   * full 100 kg carried forward, inventing 50 kg of metal every time.
+   *
+   * Only when the leftover is not itself being typed. The castings stage and
+   * an amendment both put that figure on screen, and a number somebody has
+   * just typed while looking at the furnace is not something to adjust
+   * underneath them - there, the two fields stand as entered.
+   */
   const heel = heelGiven
     ? parseFloat(String(metalRemaining))
-    // Not on screen when closing, so what was recorded with the castings
-    // stands; a batch that never had one falls back to the calculation
-    : record.metalRemaining ?? suggestedHeel(charge, output.poured);
+    : heelBeforePigging - piggingScrapNum;
 
   if (!Number.isFinite(heel) || heel < 0) {
     return NextResponse.json(
-      { error: "Metal left in the furnace cannot be negative" },
+      {
+        error: heelGiven
+          ? "Metal left in the furnace cannot be negative"
+          : `${formatWeight(piggingScrapNum)} cannot be pigged out of the ${formatWeight(heelBeforePigging)} left in the furnace. Correct the pigging, or the leftover recorded with the castings.`,
+      },
       { status: 400 }
     );
   }

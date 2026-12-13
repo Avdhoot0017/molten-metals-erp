@@ -21,6 +21,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { SearchSelect } from "@/components/ui/search-select";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Modal, ModalFooter } from "@/components/ui/modal";
@@ -47,6 +48,29 @@ function queueKeyOf(item: {
   if (item.routeStepId) return `STEP:${item.routeStepId}`;
   return "";
 }
+
+/**
+ * Separates the part from the queue inside an "add a part" option value.
+ *
+ * "|" is not in a cuid or a stage key, and the value is split once from the
+ * left, so a queue key that contains it would still come back whole.
+ */
+const QUEUE_SEP = "|";
+
+/**
+ * A few words for a queue, for the "add a part" list.
+ *
+ * The queue's own label carries its waiting count ("De Coring queue - 7
+ * waiting"), which is the right thing beside a line being worked but too much
+ * inside an option that is already a part code and a name. This names the pile
+ * and nothing else.
+ */
+function queueShortName(stageKey: string, fallback: string): string {
+  if (stageKey.startsWith("REJECT:")) return "its rejected castings";
+  if (stageKey.startsWith("REWORK:")) return "its repair pile";
+  if (stageKey.startsWith("STEP:")) return "its own queue";
+  return fallback;
+}
 import {
   announcePiecesChanged,
   useRefreshOnChange,
@@ -59,6 +83,7 @@ import {
   WEIGHT_UNIT,
 } from "@/lib/units";
 import { canWrite } from "@/lib/permissions";
+import { expectedScrapOf } from "@/lib/parts";
 import type { ActivityType, UserRole } from "@/types";
 
 interface PartRef {
@@ -67,6 +92,13 @@ interface PartRef {
   partCode: string;
   /** Grams. Used to work out what rejects weigh when nobody weighed them. */
   weightPerPiece: number;
+  /**
+   * Grams of metal the mould takes, gating and all. Null for a part recorded
+   * before pouring weights were kept - the difference between this and the
+   * finished casting IS the runner & riser, so without it nothing can be
+   * suggested and nothing is. See expectedScrapOf in lib/parts.ts.
+   */
+  pouringWeight?: number | null;
   /** The stations this part passes through, in order. */
   routeSteps?: Array<{
     id: string;
@@ -267,6 +299,8 @@ export default function FettlingPage() {
   const [formNotes, setFormNotes] = React.useState("");
   const [lines, setLines] = React.useState<DraftLine[]>([]);
   const [partToAdd, setPartToAdd] = React.useState("");
+  /** Makes every added line's key its own, however its queue later changes. */
+  const lineSeq = React.useRef(0);
 
   const canManage = role ? canWrite({ role }, "fettling") : false;
   /*
@@ -378,15 +412,22 @@ export default function FettlingPage() {
     label: t.name,
   }));
 
+  /*
+   * The parts this sheet can be written against.
+   *
+   * `keywords` repeats what the label already shows, so the search is defined
+   * by the same two things the bench reads: the code off the drawing and the
+   * part's name. Spelling it out here rather than relying on the label means a
+   * change to how the line is written cannot silently change what can be
+   * found.
+   */
   const partOptions = parts.map((p) => ({
     value: p.id,
     label: `${p.partCode} - ${p.name}`,
+    keywords: `${p.partCode} ${p.name}`,
   }));
 
-  // A part already on the list should not be offered again
-  const availablePartOptions = partOptions.filter(
-    (o) => !lines.some((l) => l.partId === o.value)
-  );
+
 
   /*
    * Newest entry at the top.
@@ -567,6 +608,97 @@ export default function FettlingPage() {
     [parts, formActivityTypeId, availableIn, pilesFor]
   );
 
+  /**
+   * The queues a part already has a line for on this sheet.
+   *
+   * A part is on the sheet once per QUEUE, not once per day. At a station that
+   * judges castings there are two piles of the same part - the ones on their
+   * way down the route, and the ones the furnace already turned down, waiting
+   * for the same decoring before they go to the melt. Both are real work and
+   * both have to be counted, separately, which could not be done while the
+   * part disappeared from the list the moment it was added once.
+   */
+  const takenQueues = React.useMemo(() => {
+    const taken = new Map<string, Set<string>>();
+    for (const line of lines) {
+      const set = taken.get(line.partId) ?? new Set<string>();
+      set.add(line.source);
+      taken.set(line.partId, set);
+    }
+    return taken;
+  }, [lines]);
+
+  /** The queues of this part that no line has claimed yet. */
+  const freeQueuesFor = React.useCallback(
+    (partId: string) => {
+      const taken = takenQueues.get(partId) ?? new Set<string>();
+      return sourcesFor(partId).filter((option) => !taken.has(option.value));
+    },
+    [sourcesFor, takenQueues]
+  );
+
+  /*
+   * One entry per pile of work, not one per part.
+   *
+   * A part standing at a judging station is two jobs: the castings on their
+   * way down the route, and the ones the furnace turned down, which need the
+   * same decoring before they can go to the melt. Both are counted, and
+   * counted apart - so both are offered, each with what is waiting in it,
+   * rather than the part vanishing from the list after the first line.
+   *
+   * A part with one queue - which is most of them, at most benches - is a
+   * single entry reading exactly as it always did.
+   */
+  const availablePartOptions = partOptions.flatMap((option) => {
+    const free = freeQueuesFor(option.value);
+    const all = sourcesFor(option.value);
+    if (free.length === 0) return [];
+    if (all.length <= 1) {
+      return [{ ...option, value: `${option.value}${QUEUE_SEP}${free[0].value}` }];
+    }
+    return free.map((queue) => ({
+      ...option,
+      value: `${option.value}${QUEUE_SEP}${queue.value}`,
+      label: `${option.label} - ${queueShortName(queue.value, queue.label)} (${queue.available} waiting)`,
+      keywords: `${option.keywords} ${queue.label}`,
+    }));
+  });
+
+  /**
+   * Whether this sheet's process is the one that cuts the gating system off.
+   *
+   * Riser cutting, normally, and it is ticked per process in Settings rather
+   * than matched on a name here - shops name their benches differently, and a
+   * rule keyed off spelling breaks the first time one is renamed.
+   *
+   * Only that sheet asks for the weight. Every other bench removes no gating,
+   * so a figure typed on one would be runner & riser stock that no casting
+   * produced - and the field inviting it on the belt sander sheet was the bug.
+   */
+  const cutsRunnerRaiser = React.useMemo(
+    () =>
+      activityTypes.find((t) => t.id === formActivityTypeId)
+        ?.cutsRunnerRaiser === true,
+    [activityTypes, formActivityTypeId]
+  );
+
+  /*
+   * A process switched away from riser cutting must not keep its weights.
+   *
+   * The field is gone from the screen at that point, so a figure left in the
+   * draft would be invisible and still submitted - metal booked to stock that
+   * nobody could see they had entered. The server refuses it too; this is so
+   * the operator never has to be told.
+   */
+  React.useEffect(() => {
+    if (cutsRunnerRaiser) return;
+    setLines((current) =>
+      current.some((line) => line.runnerRaiserWeight !== "")
+        ? current.map((line) => ({ ...line, runnerRaiserWeight: "" }))
+        : current
+    );
+  }, [cutsRunnerRaiser]);
+
   /*
    * Keep each line pointed at a queue the chosen process can actually work.
    *
@@ -579,13 +711,34 @@ export default function FettlingPage() {
   React.useEffect(() => {
     setLines((current) => {
       let changed = false;
+      /*
+       * Queues already spoken for, so two lines of the same part cannot be
+       * re-pointed onto the same pile. Lines that keep their queue claim it
+       * first; the rest take what is left, in order.
+       */
+      const claimed = new Map<string, Set<string>>();
+      const claim = (partId: string, source: string) => {
+        const set = claimed.get(partId) ?? new Set<string>();
+        set.add(source);
+        claimed.set(partId, set);
+      };
+      for (const line of current) {
+        if (sourcesFor(line.partId).some((o) => o.value === line.source)) {
+          claim(line.partId, line.source);
+        }
+      }
+
       const next = current.map((line) => {
         const options = sourcesFor(line.partId);
         // A repair line stays put as long as the bench can still work that
         // pile - which pile a welder is on does not depend on the process name
         if (options.some((o) => o.value === line.source)) return line;
-        const resolved = options[0]?.value ?? "";
+        const free = options.filter(
+          (o) => !claimed.get(line.partId)?.has(o.value)
+        );
+        const resolved = free[0]?.value ?? "";
         if (resolved === line.source) return line;
+        if (resolved !== "") claim(line.partId, resolved);
         changed = true;
         return { ...line, source: resolved, returnTo: "" };
       });
@@ -714,23 +867,55 @@ export default function FettlingPage() {
     setFormDate("");
   };
 
-  const addLine = (partId: string) => {
+  /**
+   * Adds a line for one pile of work.
+   *
+   * Takes "<partId>|<queue>" - which pile was chosen, not just which part,
+   * because a part can stand in two of them at once.
+   */
+  const addLine = (choice: string) => {
+    if (!choice) return;
+    const cut = choice.indexOf(QUEUE_SEP);
+    const partId = cut === -1 ? choice : choice.slice(0, cut);
+    const chosenQueue = cut === -1 ? "" : choice.slice(cut + QUEUE_SEP.length);
     if (!partId) return;
-    setLines((current) => [
-      ...current,
-      {
-        key: `${partId}|${sourcesFor(partId)[0]?.value ?? "new"}`,
-        partId,
-        partsCompleted: "",
-        partsRejected: "",
-        rejectedWeight: "",
-        runnerRaiserWeight: "",
+    setLines((current) => {
+      /*
+       * Read from `current` rather than from the memo, so adding two piles of
+       * the same part in quick succession cannot put both lines on one pile -
+       * the memo is a render behind.
+       */
+      const taken = new Set(
+        current.filter((l) => l.partId === partId).map((l) => l.source)
+      );
+      const free = sourcesFor(partId).filter((o) => !taken.has(o.value));
+      const source = free.some((o) => o.value === chosenQueue)
+        ? chosenQueue
         // The station's own queue by default; repair work is the exception
-        source: sourcesFor(partId)[0]?.value ?? "",
-        reworkQty: "",
-        returnTo: "",
-      },
-    ]);
+        : free[0]?.value ?? "";
+      if (taken.has(source)) return current;
+      return [
+        ...current,
+        {
+          /*
+           * Unique whatever happens to the source afterwards.
+           *
+           * The key used to be part + queue, which collided when a line was
+           * re-pointed at another pile and the part was then added again:
+           * two lines with one key, and typing in either wrote to both.
+           */
+          key: `${partId}|${source}|${lineSeq.current++}`,
+          partId,
+          partsCompleted: "",
+          partsRejected: "",
+          rejectedWeight: "",
+          runnerRaiserWeight: "",
+          source,
+          reworkQty: "",
+          returnTo: "",
+        },
+      ];
+    });
     setPartToAdd("");
   };
 
@@ -849,10 +1034,15 @@ export default function FettlingPage() {
           l.rejectedWeight.trim() === ""
             ? null
             : parseWeightInput(l.rejectedWeight),
-        // Blank is null, not 0: nobody weighed a runner on this line, which is
-        // not the same as having weighed one and read nothing
+        /*
+         * Blank is null, not 0: nobody weighed a runner on this line, which is
+         * not the same as having weighed one and read nothing.
+         *
+         * Null outright on a process that cuts no gating - the field is not on
+         * screen there, so anything still in the draft was never seen.
+         */
         runnerRaiserWeight:
-          l.runnerRaiserWeight.trim() === ""
+          !cutsRunnerRaiser || l.runnerRaiserWeight.trim() === ""
             ? null
             : parseWeightInput(l.runnerRaiserWeight),
         source: l.source || null,
@@ -1332,7 +1522,16 @@ export default function FettlingPage() {
               Parts Worked
             </h4>
 
-            <Select
+            {/*
+              * Typed into rather than scrolled.
+              *
+              * The bench works from a drawing with the code on it, and a
+              * native drop-down cannot be searched - so finding the part meant
+              * scrolling a list of hundreds to match a code already in hand.
+              * Nothing is accepted that was not chosen from the list, so a
+              * mistyped code still cannot become a line.
+              */}
+            <SearchSelect
               label="Add a part"
               options={availablePartOptions}
               value={partToAdd}
@@ -1340,8 +1539,10 @@ export default function FettlingPage() {
               placeholder={
                 availablePartOptions.length === 0
                   ? "All parts added"
-                  : "Choose a part to add"
+                  : "Search by part code or name"
               }
+              noOptionsMessage="All parts added"
+              emptyMessage="No part matches that code or name"
               className="h-12"
             />
 
@@ -1369,6 +1570,43 @@ export default function FettlingPage() {
                   // However many are in whichever queue this draws from
                   // Edit-aware: includes what this entry already took
                   const waiting = chosen?.available ?? 0;
+                  /*
+                   * The two piles of this part at this station, when there are
+                   * two - the station's own queue and the castings the furnace
+                   * turned down. Null at a bench that judges nothing, which is
+                   * every bench but decoring.
+                   */
+                  const goodPile = sources.find((o) => o.value.startsWith("STEP:"));
+                  const rejectPile = sources.find((o) => o.value.startsWith("REJECT:"));
+                  const bothPiles =
+                    goodPile &&
+                    rejectPile &&
+                    // A repair line draws from neither of them, so the pair
+                    // would only be noise on it
+                    (line.source === goodPile.value ||
+                      line.source === rejectPile.value)
+                      ? { good: goodPile, rejects: rejectPile }
+                      : null;
+                  const stationName = goodPile
+                    ? part?.routeSteps?.find(
+                        (r) => `STEP:${r.id}` === goodPile.value
+                      )?.activityType.name
+                    : undefined;
+                  /** The tray this line is NOT counting. */
+                  const otherPile = bothPiles
+                    ? isRejectPile
+                      ? bothPiles.good
+                      : bothPiles.rejects
+                    : null;
+                  /** Whether that other tray is already a line of its own. */
+                  const otherPileOnSheet =
+                    !!otherPile &&
+                    lines.some(
+                      (other) =>
+                        other.partId === line.partId &&
+                        other.key !== line.key &&
+                        other.source === otherPile.value
+                    );
                   // The server refuses this; saying so here saves the trip
                   const overQueue = done > waiting;
                   const toRepair = parseInt(line.reworkQty) || 0;
@@ -1377,6 +1615,26 @@ export default function FettlingPage() {
                   // Only melted pieces are scrap metal - one on the repair
                   // bench is still a casting
                   const calculated = toMelt * (part?.weightPerPiece ?? 0);
+                  /*
+                   * What the runners off this line's castings should weigh.
+                   *
+                   * The gating is poured with the casting and cut off again,
+                   * so one casting's worth is the mould's weight less the
+                   * finished part's - the same difference lib/parts.ts works
+                   * out everywhere else, rather than a second opinion about it
+                   * here. Null when nobody recorded a pouring weight for the
+                   * part, and then nothing is suggested: a guess printed in
+                   * the same place as a real figure is worse than a blank.
+                   */
+                  const runnerPerPiece = part
+                    ? expectedScrapOf({
+                        weightPerPiece: part.weightPerPiece,
+                        // Absent and null mean the same thing here: no figure
+                        pouringWeight: part.pouringWeight ?? null,
+                      })
+                    : null;
+                  const runnerExpected =
+                    runnerPerPiece !== null && done > 0 ? runnerPerPiece * done : null;
                   // What whole castings would weigh. Offered as the placeholder
                   // so the operator sees the figure their entry replaces.
 
@@ -1480,20 +1738,122 @@ export default function FettlingPage() {
                             melt, or to the repair bench if a weld can save
                             one.
                           </p>
+                          {/*
+                            * Where this weight used to be asked for.
+                            *
+                            * It was the "Rejected Part Scrap" box on Complete
+                            * Batch, which asked the furnace for the weight of
+                            * castings nobody could judge yet - the sand was
+                            * still in them. It is weighed here instead, as
+                            * they are decored, and it is the same figure going
+                            * to the same stock line. Worth saying, because
+                            * somebody who used to type it on the batch needs
+                            * to know it has not been dropped.
+                            */}
+                          <p className="mt-1 text-xs text-amber-800">
+                            Their weight is the batch&apos;s rejected-part
+                            scrap. It is entered below and added to
+                            rejected-part stock from here, which is why the
+                            batch no longer asks for it when it is closed.
+                          </p>
                         </div>
                       )}
 
-                      {/* Which queue this work draws from. Repair work comes
-                          off another station's reject pile, not this one's
-                          queue, so it has to be named rather than assumed. */}
+                      {/*
+                        * Both piles of this part, side by side.
+                        *
+                        * A decoring bench has two trays of the same casting
+                        * standing at it and has to decore every piece in both
+                        * - the accepted ones to send on down the route, the
+                        * rejected ones before they can be melted. The line
+                        * being filled in only counts one of them, so the other
+                        * is stated here: without it the bench sees "7 waiting"
+                        * and has no way to know the other 3 are theirs too.
+                        *
+                        * Only where there really are two. A part standing in
+                        * one queue says nothing, which is every part at every
+                        * bench that does not judge castings.
+                        *
+                        * Above the "Working on" picker, not below it: this is
+                        * what that choice is between, so it has to be read
+                        * before the choice is made rather than explaining it
+                        * afterwards.
+                        */}
+                      {bothPiles && (
+                        <div className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--muted)] p-2.5">
+                          <p className="mb-1.5 text-xs font-medium text-[var(--foreground)]">
+                            Waiting at {stationName ?? "this bench"} - both need
+                            decoring
+                          </p>
+                          <div className="grid grid-cols-2 gap-2">
+                            {[
+                              { pile: bothPiles.good, name: "Accepted", after: "carry on down the route" },
+                              { pile: bothPiles.rejects, name: "Rejected", after: "go to the melt" },
+                            ].map(({ pile, name, after }) => {
+                              const here = pile.value === line.source;
+                              return (
+                                <div
+                                  key={pile.value}
+                                  className={`rounded-md border p-2 ${
+                                    here
+                                      ? "border-[var(--primary)] bg-[var(--background)]"
+                                      : "border-transparent"
+                                  }`}
+                                >
+                                  <p className="text-xs text-[var(--muted-foreground)]">
+                                    {name}
+                                    {here && " - counting these"}
+                                  </p>
+                                  <p className="text-sm font-semibold text-[var(--foreground)]">
+                                    {pile.available} waiting
+                                  </p>
+                                  <p className="text-xs text-[var(--muted-foreground)]">
+                                    then {after}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {/* The other tray is a second line, not a bigger
+                              number on this one - they are counted apart */}
+                          {!otherPileOnSheet && (
+                            <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
+                              The {isRejectPile ? "accepted" : "rejected"} ones
+                              are a line of their own - add them from the list
+                              above to record that work too.
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {/*
+                        * Which queue this work draws from. Repair work comes
+                        * off another station's reject pile, not this one's
+                        * queue, so it has to be named rather than assumed.
+                        *
+                        * A pile another line of this part is already on is
+                        * left out: two lines on one pile are the same work
+                        * counted twice, and the server refuses it anyway.
+                        */}
                       {sources.length > 1 && (
                         <div className="mb-3">
                           <Select
                             label="Working on"
-                            options={sources.map((o) => ({
-                              value: o.value,
-                              label: o.label,
-                            }))}
+                            options={sources
+                              .filter(
+                                (o) =>
+                                  o.value === line.source ||
+                                  !lines.some(
+                                    (other) =>
+                                      other.key !== line.key &&
+                                      other.partId === line.partId &&
+                                      other.source === o.value
+                                  )
+                              )
+                              .map((o) => ({
+                                value: o.value,
+                                label: o.label,
+                              }))}
                             value={line.source}
                             onChange={(value) =>
                               updateLine(line.key, {
@@ -1587,12 +1947,13 @@ export default function FettlingPage() {
                         * LM6 part and an LM9 part feeds two different stock
                         * lines.
                         *
-                        * Always optional. Most benches cut no risers, and the
-                        * one that does may still have a job that produced
-                        * none. Nothing is filled in - this is a weight off a
-                        * scale, and a calculated figure booked as a weighed
-                        * one is stock the plant does not have.
+                        * Shown only on the sheet for the process ticked as
+                        * cutting it. Still optional there: a job at that bench
+                        * may produce none. Nothing is ever filled in - this is
+                        * a weight off a scale, and a calculated figure booked
+                        * as a weighed one is stock the plant does not have.
                         */}
+                      {cutsRunnerRaiser && (
                       <div className="mt-3 max-w-xs">
                         <Input
                           label={`Runner & riser cut off (${WEIGHT_UNIT})`}
@@ -1607,6 +1968,49 @@ export default function FettlingPage() {
                             })
                           }
                         />
+                        {/*
+                          * What the drawing says these runners weigh.
+                          *
+                          * Shown, never filled in: this is a weight off the
+                          * shop's scale, and a calculated figure booked as a
+                          * weighed one is stock the plant does not have. It is
+                          * worth printing all the same - a runner that comes
+                          * off at half the expected weight is a short pour or
+                          * a miscount, and the bench is the only place that
+                          * can still tell which.
+                          *
+                          * A real difference is allowed - that is the point of
+                          * weighing - so being out turns the line red rather
+                          * than refusing the entry.
+                          */}
+                        {runnerExpected !== null && (() => {
+                          const typed = parseWeightInput(line.runnerRaiserWeight);
+                          const entered = line.runnerRaiserWeight.trim() !== "";
+                          // A tenth out on a single casting is the scale, not
+                          // a mistake; a tenth per casting adds up to one
+                          const tolerance = Math.max(100, runnerExpected * 0.2);
+                          const off = entered && Math.abs(typed - runnerExpected) > tolerance;
+                          return (
+                            <p
+                              className={`mt-1.5 text-xs ${
+                                off ? "text-[var(--error)]" : "text-amber-700"
+                              }`}
+                            >
+                              About {formatWeight(runnerExpected)} expected
+                              &mdash; {done} x{" "}
+                              {formatWeight(runnerPerPiece ?? 0)} of gating
+                              {off && (
+                                <>
+                                  {" "}
+                                  You entered {formatWeight(typed)} -{" "}
+                                  {formatWeight(Math.abs(typed - runnerExpected))}{" "}
+                                  {typed > runnerExpected ? "more" : "less"}.
+                                  Check it.
+                                </>
+                              )}
+                            </p>
+                          );
+                        })()}
                         {parseWeightInput(line.runnerRaiserWeight) > 0 && (
                           <p className="mt-1.5 text-xs text-amber-700">
                             Adding{" "}
@@ -1617,6 +2021,7 @@ export default function FettlingPage() {
                           </p>
                         )}
                       </div>
+                      )}
 
                       {/* Rejected does not have to mean melted: a weld can
                           save a casting, and melting it would put good metal
@@ -1671,7 +2076,22 @@ export default function FettlingPage() {
                                 the only thing it describes. */}
                             <div>
                               <Input
-                                label={`Weight to melt (${WEIGHT_UNIT})`}
+                                /*
+                                 * Named for what it is on this pile.
+                                 *
+                                 * Every casting here was rejected before the
+                                 * bench saw it, so the whole figure IS the
+                                 * batch's rejected-part scrap - the words the
+                                 * production screen used for it. On an
+                                 * ordinary line only the melted few are scrap,
+                                 * so "weight to melt" is the honest label
+                                 * there.
+                                 */
+                                label={
+                                  isRejectPile
+                                    ? `Rejected part scrap (${WEIGHT_UNIT})`
+                                    : `Weight to melt (${WEIGHT_UNIT})`
+                                }
                                 type="number"
                                 min="0"
                                 step="any"

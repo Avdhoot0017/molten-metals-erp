@@ -206,7 +206,19 @@ model ActivityType {
    * Defaulted false, so nothing behaves differently until it is ticked in
    * Settings. See rejectsJudgedInFettling in lib/parts.ts.
    */
-  judgesRejects Boolean  @default(false)
+  judgesRejects Boolean @default(false)
+
+  /**
+   * True for the process that cuts the runner & riser off - riser cutting.
+   * The gating system comes off at one bench, so that is the only sheet the
+   * weight is asked for on. Every other process would be collecting a figure
+   * for metal it never removed, and it goes straight into runner & riser
+   * stock, so a stray entry is stock no casting produced.
+   * Defaulted false; the migration that added it ticks riser cutting by name
+   * when nothing is ticked yet, so the field is not invisible on day one.
+   */
+  cutsRunnerRaiser Boolean @default(false)
+
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
