@@ -42,12 +42,23 @@ export class MovementRefused extends Error {}
  */
 export const COMBINED_REPAIR = "REWORK:ALL";
 
+/**
+ * How the form names a station's rejected-casting pile, matching the stage key
+ * those pieces are standing in. See rejectKey in lib/pieces.ts.
+ */
+export const REJECT_QUEUE = "REJECT:";
+
 export interface NormalisedItem {
   partId: string;
   partsCompleted: number;
   partsRejected: number;
   /** Weighed scrap in grams, or null to use count x the part's weight. */
   rejectedWeight: number | null;
+  /**
+   * The runner & riser cut off this line's castings, weighed, in grams.
+   * Null means none was weighed - which is every bench that cuts no risers.
+   */
+  runnerRaiserWeight: number | null;
   /**
    * The station in this part's route that this work belongs to.
    *
@@ -60,6 +71,12 @@ export interface NormalisedItem {
   reworkQty: number;
   /** Set when this line repairs rejects instead of working the route. */
   reworkFromStepId: string | null;
+  /**
+   * Set when this line clears a station's REJECTED-CASTING pile - castings
+   * turned down at the furnace that still need this station's work before
+   * they can be melted. Nothing from this pile rejoins the route.
+   */
+  rejectFromStepId: string | null;
   /** Where repaired pieces rejoin the route. */
   returnStepId: string | null;
 }
@@ -151,6 +168,42 @@ export async function normaliseItems(
       };
     }
 
+    /*
+     * The runner & riser cut off this line's castings.
+     *
+     * Always optional: most benches cut no risers, and a day's work at one
+     * that does may still produce none. Blank means none was weighed, which
+     * is not the same as a weighed nothing - but both book no stock, so the
+     * distinction only matters as a record of what was asked.
+     */
+    const hasRunner =
+      line.runnerRaiserWeight !== null &&
+      line.runnerRaiserWeight !== undefined &&
+      line.runnerRaiserWeight !== "";
+    const runnerRaiserWeight = hasRunner ? Number(line.runnerRaiserWeight) : null;
+    if (
+      runnerRaiserWeight !== null &&
+      (!Number.isFinite(runnerRaiserWeight) || runnerRaiserWeight < 0)
+    ) {
+      return {
+        ok: false,
+        error: "Runner & riser weight must be a number of 0 or more",
+      };
+    }
+    /*
+     * A runner comes off a casting, so there has to be a casting.
+     *
+     * Not a pedantic check: this weight goes straight into runner & riser
+     * stock, and a figure entered against a line with no work on it would be
+     * metal in stock that no casting produced.
+     */
+    if (runnerRaiserWeight !== null && runnerRaiserWeight > 0 && done === 0) {
+      return {
+        ok: false,
+        error: "A runner & riser weight needs a count of parts done to go with it",
+      };
+    }
+
     // Of the rejects, how many are worth saving. Blank means none - which is
     // what every entry recorded before rework existed meant.
     const rework =
@@ -188,10 +241,12 @@ export async function normaliseItems(
       partsCompleted: done,
       partsRejected: rejected,
       rejectedWeight,
+      runnerRaiserWeight,
       reworkQty: rework,
       // Filled in below, once the parts' routes have been read
       routeStepId: null,
       reworkFromStepId: null,
+      rejectFromStepId: null,
       returnStepId: null,
       // Carried through so the route resolution below can read them
       source: typeof line.source === "string" ? line.source : null,
@@ -253,6 +308,40 @@ export async function normaliseItems(
      * route at all. The caller says which by naming the queue.
      */
     const isRework = line.source?.startsWith("REWORK:") ?? false;
+
+    /*
+     * The third kind: clearing a station's rejected-casting pile.
+     *
+     * These castings were turned down at the furnace and are standing at this
+     * station because they cannot be melted until it has done its work - the
+     * core sand has to come out before a cored casting can go in the furnace,
+     * or onto a scale that means anything. Decoring them is real work and
+     * belongs on the sheet; it simply moves no pieces onward, because none of
+     * them passed.
+     */
+    if (line.source?.startsWith(REJECT_QUEUE)) {
+      const stepId = line.source.slice(REJECT_QUEUE.length);
+      const step = route.find((s) => s.id === stepId);
+      if (!step) {
+        return {
+          ok: false,
+          error: `That rejected-castings pile does not belong to ${code}`,
+        };
+      }
+      /*
+       * Every piece in this pile is already a reject - that is what put it
+       * there. A line claiming otherwise would quietly pass furnace rejects
+       * off as good castings and send them down the route.
+       */
+      if (item.partsRejected !== item.partsCompleted) {
+        return {
+          ok: false,
+          error: `Every casting in that pile was already rejected at the furnace, so all ${item.partsCompleted} of them count as rejected here. ${code} has ${item.partsRejected} entered.`,
+        };
+      }
+      item.rejectFromStepId = stepId;
+      continue;
+    }
 
     /*
      * "All of this part's rejects", as one line.
@@ -362,6 +451,8 @@ export async function normaliseItems(
       let toDo = item.partsCompleted;
       let toScrap = item.partsRejected;
       let weightLeft = item.rejectedWeight;
+      // Carried onto the first row only - see the push below
+      let runnerLeft = item.runnerRaiserWeight;
 
       for (const pile of mine) {
         if (toDo <= 0) break;
@@ -383,13 +474,18 @@ export async function normaliseItems(
           partsCompleted: take,
           partsRejected: scrapped,
           rejectedWeight: weightHere,
+          // The whole line's runner weight rides on its first row. Splitting
+          // it across piles would invent a breakdown nobody weighed.
+          runnerRaiserWeight: runnerLeft,
           reworkQty: 0,
           routeStepId: null,
           reworkFromStepId: pile.routeStepId,
+          rejectFromStepId: null,
           // Saved pieces go back to the station that rejected them - with the
           // piles combined there is no single answer to ask for
           returnStepId: pile.routeStepId,
         });
+        runnerLeft = null;
       }
     }
   }
@@ -406,9 +502,11 @@ export async function normaliseItems(
     partsCompleted: i.partsCompleted,
     partsRejected: i.partsRejected,
     rejectedWeight: i.rejectedWeight,
+    runnerRaiserWeight: i.runnerRaiserWeight,
     reworkQty: i.reworkQty,
     routeStepId: i.routeStepId,
     reworkFromStepId: i.reworkFromStepId,
+    rejectFromStepId: i.rejectFromStepId,
     returnStepId: i.returnStepId,
   })),
   ];
@@ -464,6 +562,7 @@ async function pieceMovementsFor(activityId: string): Promise<{
       routeStepId: true,
       reworkQty: true,
       reworkFromStepId: true,
+      rejectFromStepId: true,
       returnStepId: true,
       part: {
         select: {
@@ -490,6 +589,7 @@ async function movementsFor(activityId: string) {
       partsRejected: true,
       reworkQty: true,
       rejectedWeight: true,
+      runnerRaiserWeight: true,
       part: { select: { weightPerPiece: true, alloyGrade: true } },
     },
   });
@@ -847,6 +947,7 @@ if (!canRecordFettlingActivity(session)) {
           partsRejected: i.partsRejected,
           reworkQty: i.reworkQty,
           rejectedWeight: i.rejectedWeight,
+          runnerRaiserWeight: i.runnerRaiserWeight,
           part: parsed.parts.get(i.partId)!,
         }))
       );
@@ -1101,6 +1202,7 @@ if (!canRecordFettlingActivity(session)) {
             partsRejected: i.partsRejected,
             reworkQty: i.reworkQty,
             rejectedWeight: i.rejectedWeight,
+            runnerRaiserWeight: i.runnerRaiserWeight,
             part: parsed.parts.get(i.partId)!,
           }))
         );

@@ -88,7 +88,10 @@ export async function GET(request: NextRequest) {
           select: {
             id: true,
             sequence: true,
-            activityType: { select: { id: true, name: true } },
+            // judgesRejects: the station with a second pile standing at it -
+            // the castings the furnace turned down, waiting to be decored
+            // before they can be melted
+            activityType: { select: { id: true, name: true, judgesRejects: true } },
           },
         },
       },

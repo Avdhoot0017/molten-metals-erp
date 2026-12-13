@@ -97,8 +97,13 @@ export function meltedFrom(item: {
 /**
  * The scrap a day's fettling put into stock.
  *
- * A casting rejected at fettling is scrap metal, not just a number: two
- * rejected pieces of a 1.2 kg part are 2.4 kg that has to appear somewhere.
+ * Two kinds of it. A casting rejected at fettling is scrap metal, not just a
+ * number: two rejected pieces of a 1.2 kg part are 2.4 kg that has to appear
+ * somewhere. And the runner & riser cut off at riser cutting is scrap too -
+ * weighed on this shop's scale, because this is where it comes off the
+ * casting. It used to be asked for when a production batch was closed, which
+ * asked the furnace for a weight that does not exist until the fettling shop
+ * has had the castings.
  * The alloy comes from the part - a casting drawing specifies one, which is
  * why the grade lives on the part rather than being asked for on every entry.
  *
@@ -113,18 +118,33 @@ export function fettlingScrapMovements(
     partsRejected: number;
     reworkQty?: number;
     rejectedWeight?: number | null;
+    /** The runner & riser cut off this line's castings, weighed. */
+    runnerRaiserWeight?: number | null;
     part: { weightPerPiece: number; alloyGrade: string };
   }>
 ): Map<AluminumType, number> {
   const moves = new Map<AluminumType, number>();
+  const add = (form: "REJECTED_PART" | "RUNNER_RAISER", grade: string, weight: number) => {
+    if (weight <= 0) return;
+    const type = materialType(form, grade);
+    moves.set(type, (moves.get(type) ?? 0) + weight);
+  };
 
   for (const item of items) {
-    if (meltedFrom(item) <= 0) continue;
-    const weight = rejectedScrapWeight(item);
-    if (weight <= 0) continue;
+    // Rejected castings that went into the furnace, not onto a repair bench
+    if (meltedFrom(item) > 0) {
+      add("REJECTED_PART", item.part.alloyGrade, rejectedScrapWeight(item));
+    }
 
-    const type = materialType("REJECTED_PART", item.part.alloyGrade);
-    moves.set(type, (moves.get(type) ?? 0) + weight);
+    /*
+     * The runner & riser, which has nothing to do with the rejects.
+     *
+     * It comes off every casting that passes through riser cutting, good or
+     * bad, so it is booked whatever the line's reject count is - the two were
+     * briefly in the same branch here, which would have silently thrown away
+     * the runner weight of a clean day's work.
+     */
+    add("RUNNER_RAISER", item.part.alloyGrade, item.runnerRaiserWeight ?? 0);
   }
 
   return moves;

@@ -29,6 +29,18 @@ export function reworkKey(routeStepId: string): string {
   return `REWORK:${routeStepId}`;
 }
 
+/**
+ * Castings rejected at the furnace that still need this station's work.
+ *
+ * A cored casting cannot go into the furnace with its sand still in it, and
+ * nobody can weigh it honestly either, so a reject queues at decoring exactly
+ * as a good casting does - in a pile of its own, because the two are going to
+ * different places. Nothing leaving this pile moves on down the route.
+ */
+export function rejectKey(routeStepId: string): string {
+  return `REJECT:${routeStepId}`;
+}
+
 /** The structured columns that go with a stage key, for querying and display. */
 export function stageColumns(stageKey: string): {
   kind: StageKind;
@@ -38,6 +50,9 @@ export function stageColumns(stageKey: string): {
   if (stageKey.startsWith("REWORK:")) {
     return { kind: "REWORK", routeStepId: stageKey.slice(7) };
   }
+  if (stageKey.startsWith("REJECT:")) {
+    return { kind: "REJECT", routeStepId: stageKey.slice(7) };
+  }
   return { kind: "WAITING", routeStepId: stageKey.slice(5) };
 }
 
@@ -46,6 +61,26 @@ export interface RouteStepRef {
   id: string;
   sequence: number;
   activityTypeId: string;
+  /**
+   * True when this is the station that decides whether a casting is good -
+   * decoring, normally. See ActivityType.judgesRejects.
+   *
+   * Optional because most callers do not care: it matters only when a batch
+   * lands its castings, which is the one moment the REJECT pile is created.
+   * Absent reads as false, which is how every route behaved before it existed.
+   */
+  judgesRejects?: boolean;
+}
+
+/**
+ * The station on this route that judges castings, if any.
+ *
+ * There is at most one that matters: the first. A part cannot be judged twice
+ * in one pass, and the earliest judging station is where its rejects are
+ * found - everything after it works on castings that have already passed.
+ */
+export function judgingStep(route: RouteStepRef[]): RouteStepRef | null {
+  return route.find((step) => step.judgesRejects) ?? null;
 }
 
 /**
@@ -94,41 +129,73 @@ export function addMove(
 }
 
 /**
- * What a completed batch puts into the shop: its good castings, at the first
- * station of each part's route.
+ * What a completed batch puts into the shop.
  *
- * Rejected castings are not here. They were scrapped at the furnace and booked
- * to the melt as metal; they never became pieces on the floor.
+ * The good castings, at the first station of each part's route - and, for a
+ * part that is JUDGED in the shop, its rejected castings too, in their own
+ * pile at the judging station.
+ *
+ * That second half is the difference decoring makes. A casting rejected at the
+ * furnace is ordinarily scrap the moment it is counted: it was weighed there
+ * and booked to the melt, and it never became a piece on the floor. A CORED
+ * casting cannot be. Nobody can melt it with its sand still in it and nobody
+ * can weigh it honestly either, so it has to be decored first - the same work,
+ * at the same bench, as the good ones get. It queues there in a pile of its
+ * own, because what happens next is different: the good ones carry on down the
+ * route, these go to the melt.
+ *
+ * Before this they simply vanished from the piece ledger at the furnace, and
+ * the work of decoring them could not be written down at all.
  */
 export function productionMoves(
-  items: Array<{ partId: string; goodParts: number }>,
+  items: Array<{ partId: string; goodParts: number; rejectedParts?: number }>,
   routes: Map<string, RouteStepRef[]>
 ): StageMoves {
   const moves: StageMoves = new Map();
   for (const item of items) {
-    if (item.goodParts <= 0) continue;
     const route = routes.get(item.partId) ?? [];
-    addMove(moves, item.partId, entryStage(route), item.goodParts);
+    if (item.goodParts > 0) {
+      addMove(moves, item.partId, entryStage(route), item.goodParts);
+    }
+
+    /*
+     * Rejects only become pieces where a station judges them. Everywhere else
+     * they were judged at the furnace, booked as metal there, and are not on
+     * the floor - which is what this did for every part until now.
+     */
+    const judges = judgingStep(route);
+    if (judges && (item.rejectedParts ?? 0) > 0) {
+      addMove(moves, item.partId, rejectKey(judges.id), item.rejectedParts ?? 0);
+    }
   }
   return moves;
 }
 
 /**
- * One line of a day's work, in either of the two shapes it can take.
+ * One line of a day's work, in any of the three shapes it can take.
  *
- * Route work: pieces are taken from a station's queue and passed on.
- * Rework: pieces are taken from a station's REJECT queue and, if saved, put
- * back into the route.
+ * Route work:  pieces come out of a station's own queue and are passed on.
+ * Rework:      pieces come out of a station's REPAIR pile and, if saved, go
+ *              back into the route.
+ * Reject work: pieces come out of a station's REJECTED-CASTING pile. None of
+ *              them rejoin the route - they were rejects before the bench
+ *              touched them - so they go to the melt, or to the repair bench
+ *              if a weld can save one.
  *
- * Exactly one of routeStepId and reworkFromStepId is set. Both null means the
- * line is not part of the piece flow at all - a part with no route, or an
- * entry recorded before routing existed.
+ * Exactly one of routeStepId, reworkFromStepId and rejectFromStepId is set.
+ * All three null means the line is not part of the piece flow at all - a part
+ * with no route, or an entry recorded before routing existed.
  */
 export interface PieceWorkLine {
   partId: string;
   routeStepId: string | null;
   /** The station whose rejects are being repaired, when this is rework. */
   reworkFromStepId?: string | null;
+  /**
+   * The station whose REJECTED-CASTING pile is being worked, when this line is
+   * clearing that pile rather than the station's ordinary queue.
+   */
+  rejectFromStepId?: string | null;
   /** Where repaired pieces rejoin the route - any step of it. Defaults to
    * the one that rejected them. */
   returnStepId?: string | null;
@@ -175,6 +242,22 @@ export function fettlingMoves(
       const returnTo = item.returnStepId ?? item.reworkFromStepId;
       addMove(moves, item.partId, waitingKey(returnTo), accepted);
       // What could not be saved goes to the melt, leaving the piece flow
+      continue;
+    }
+
+    /*
+     * Clearing the reject pile: decoring castings that were already turned
+     * down at the furnace.
+     *
+     * Nothing worked here rejoins the route, because nothing here passed -
+     * these pieces were rejects before the bench touched them. The work is
+     * what makes them meltable, and that is the point of recording it. A piece
+     * a weld could still save goes to this station's repair bench instead;
+     * the rest leave the piece flow for the furnace.
+     */
+    if (item.rejectFromStepId) {
+      addMove(moves, item.partId, rejectKey(item.rejectFromStepId), -item.partsCompleted);
+      addMove(moves, item.partId, reworkKey(item.rejectFromStepId), item.reworkQty ?? 0);
       continue;
     }
 
@@ -231,7 +314,9 @@ export function describeStage(
   const { kind, routeStepId } = stageColumns(stageKey);
   const step = route.find((s) => s.id === routeStepId);
   const name = step ? processNames.get(step.activityTypeId) ?? "that station" : "that station";
-  return kind === "REWORK" ? `rework from ${name}` : name;
+  if (kind === "REWORK") return `rework from ${name}`;
+  if (kind === "REJECT") return `the rejected castings at ${name}`;
+  return name;
 }
 
 /**
