@@ -1,0 +1,306 @@
+/*
+ * What the production popups show, and what they must not.
+ *
+ * Two rules live only in the screen, so they are checked here: the assay grid
+ * follows the heat's declared result alloy, and the closing popup never draws a
+ * rejected-scrap box it cannot fill.
+ *
+ * The assay grid follows the heat's declared result alloy.
+ *
+ * Pure assertions against the same helpers the screen uses, plus a source
+ * check on the one line that was actually wrong: the stage opener used to
+ * carry resultGradeId only when the whole batch was being amended, so the
+ * melt stage - the Chemical Composition popup - opened with no grade, fell
+ * back to the LM6 grid and headed itself "LM6" whatever the heat was.
+ */
+import { readFileSync } from "node:fs";
+import { elementsForSpec, hasCompositionSpec } from "./lib/composition";
+import { filterOptions, optionMatches } from "./lib/search";
+import { expectedScrapOf } from "./lib/parts";
+
+let passed = 0;
+const failures: string[] = [];
+function check(name: string, ok: boolean, detail = "") {
+  if (ok) {
+    passed++;
+    console.log(`  ok   ${name}`);
+  } else {
+    failures.push(`${name}${detail ? ` - ${detail}` : ""}`);
+    console.log(`  FAIL ${name}${detail ? ` - ${detail}` : ""}`);
+  }
+}
+
+/** The screen's own two lines, so a change to either is caught here. */
+const labelFor = (grade: { name: string; compositionSpec: unknown } | undefined) =>
+  hasCompositionSpec(grade?.compositionSpec) && grade ? grade.name : "LM6";
+
+const LM6 = { name: "LM6", compositionSpec: [{ symbol: "Si", min: 10, max: 13 }] };
+const LM9 = {
+  name: "LM9",
+  compositionSpec: [
+    { symbol: "Si", min: 10, max: 13 },
+    { symbol: "Mg", min: 0.2, max: 0.6 },
+  ],
+};
+const NOSPEC = { name: "LM24", compositionSpec: null };
+
+console.log("\nthe heading names the alloy the heat comes out as");
+check("an alloy with its own limits is named", labelFor(LM9) === "LM9", labelFor(LM9));
+check("LM6 is still named LM6", labelFor(LM6) === "LM6");
+check(
+  "an alloy with NO limits falls back to the LM6 grid",
+  labelFor(NOSPEC) === "LM6",
+  labelFor(NOSPEC)
+);
+check(
+  "...and that fallback is flagged, not silent",
+  !hasCompositionSpec(NOSPEC.compositionSpec)
+);
+check(
+  "an unknown grade reads as the fallback too",
+  labelFor(undefined) === "LM6"
+);
+
+console.log("\nthe limits come from that alloy, not from LM6");
+{
+  const mg = elementsForSpec(LM9.compositionSpec).find((e) => e.symbol === "Mg");
+  check("LM9 judges Mg against LM9's range", mg?.max === 0.6, JSON.stringify(mg));
+  const lm6mg = elementsForSpec(LM6.compositionSpec).find((e) => e.symbol === "Mg");
+  check("LM6's grid has no Mg row of its own here", !lm6mg);
+  check(
+    "a grade with no spec gets the full LM6 grid rather than an empty one",
+    elementsForSpec(NOSPEC.compositionSpec).length > 0
+  );
+}
+
+console.log("\nthe stage opener carries the grade");
+{
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+  check(
+    "resultGradeId is read from the record on every stage",
+    /resultGradeId: record\.resultGrade\?\.id \?\? f\.resultGradeId/.test(src),
+    "the melt stage would open with no alloy and fall back to LM6"
+  );
+  const charge = src.match(/\.\.\.\(wantsCharge\s*\?\s*\{([\s\S]*?)\}\s*:\s*\{\}\)/);
+  check(
+    "...and is no longer inside the amend-only branch",
+    !!charge && !charge[1].includes("resultGradeId"),
+    charge?.[1] ?? "wantsCharge branch not found"
+  );
+}
+
+console.log("\nthe closing popup hides a rejected box it cannot fill");
+{
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+
+  /* The screen's own rule, restated: shown only when there is a figure. */
+  const shown = (amending: boolean, kgOnForm: number) =>
+    !amending && kgOnForm > 0;
+
+  check(
+    "a decored heat, with nothing weighed yet, shows no box",
+    !shown(false, 0)
+  );
+  check(
+    "a furnace-judged heat shows the figure it took at the castings stage",
+    shown(false, 2)
+  );
+  check("an amendment gets a real input instead", !shown(true, 0));
+
+  check(
+    "the screen computes it that way too",
+    /rejectedShownAtClosing\s*=\s*\n?\s*!rejectedAtClosing &&\s*parseWeightInput\(formData\.rejectedPartScrap\) > 0/.test(
+      src
+    ),
+    "rejectedShownAtClosing is not derived from the stored figure"
+  );
+  check(
+    "...and renders nothing rather than an empty read-only box",
+    /\) : rejectedShownAtClosing \? \(/.test(src) && /\) : null\}/.test(src),
+    "the else branch still draws a box"
+  );
+  check(
+    "the row is no longer a fixed three columns",
+    !/className="grid grid-cols-3 gap-4 items-start"/.test(src),
+    "a hidden box would leave a gap"
+  );
+  check(
+    "the absence is explained in a line",
+    /weighed in the fettling shop as they are\s*\n?\s*decored/.test(src),
+    "nothing tells the manager where the weight went"
+  );
+}
+
+console.log("\nthe part picker can be searched");
+{
+  const PARTS = [
+    { value: "a", label: "FW-1042 - Flywheel cover (1.20 kg/pc)", keywords: "FW-1042 Flywheel cover" },
+    { value: "b", label: "FW-1043 - Flywheel housing (3.40 kg/pc)", keywords: "FW-1043 Flywheel housing" },
+    { value: "c", label: "BRK-77 - Brake drum (5.00 kg/pc)", keywords: "BRK-77 Brake drum" },
+  ];
+
+  check("a part code finds its part", filterOptions(PARTS, "BRK-77").length === 1);
+  check(
+    "a partial code narrows rather than misses",
+    filterOptions(PARTS, "FW-104").length === 2
+  );
+  check("case does not matter", filterOptions(PARTS, "brk-77").length === 1);
+  check("a name works as well as a code", filterOptions(PARTS, "housing").length === 1);
+  check(
+    "words may be typed in any order",
+    filterOptions(PARTS, "cover flywheel").length === 1
+  );
+  check(
+    "all the words have to match, not just one",
+    filterOptions(PARTS, "flywheel drum").length === 0
+  );
+  check("an empty query leaves the list alone", filterOptions(PARTS, "").length === 3);
+  check("whitespace is not a query", filterOptions(PARTS, "   ").length === 3);
+  check(
+    "a code is found even when the label does not show it",
+    optionMatches({ label: "Flywheel cover", keywords: "FW-1042" }, "FW-1042")
+  );
+  check(
+    "something genuinely absent finds nothing",
+    filterOptions(PARTS, "gearbox").length === 0
+  );
+
+  const fett = readFileSync("app/(dashboard)/fettling/page.tsx", "utf8");
+  check(
+    "the Record Fettling Work picker is searchable too",
+    /<SearchSelect\s+label="Add a part"/.test(fett),
+    "the fettling part picker is still a plain <select>"
+  );
+  check(
+    "a part is offered once per pile, not once per part",
+    /const availablePartOptions = partOptions\.flatMap/.test(fett) &&
+      /free\.map\(\(queue\) =>/.test(fett),
+    "a part still disappears from the list after one line"
+  );
+  check(
+    "...and each pile says what is waiting in it",
+    /\$\{queue\.available\} waiting/.test(fett),
+    "the two decoring piles cannot be told apart"
+  );
+  check(
+    "a line at a judging station states BOTH piles",
+    /\{bothPiles && \(/.test(fett) &&
+      /name: "Accepted"/.test(fett) &&
+      /name: "Rejected"/.test(fett),
+    "the bench cannot see the other tray's quantity"
+  );
+  check(
+    "...with the waiting count on each",
+    /\{pile\.available\} waiting/.test(fett),
+    "the two piles are named but not counted"
+  );
+  check(
+    "...and says which one is being counted",
+    /here && " - counting these"/.test(fett),
+    "nothing says which tray the inputs belong to"
+  );
+  check(
+    "...and sits above the queue picker, not below it",
+    fett.indexOf("Both piles of this part, side by side") <
+      fett.indexOf("Which queue this work draws from. Repair work comes"),
+    "the pair explains the choice after it has been made"
+  );
+  check(
+    "...shown only on a line drawing from one of them",
+    /line\.source === goodPile\.value \|\|\s*\n?\s*line\.source === rejectPile\.value/.test(
+      fett
+    ),
+    "a repair line would show the pair too"
+  );
+  check(
+    "the reject pile asks for the batch's rejected-part scrap by name",
+    /isRejectPile\s*\n?\s*\? `Rejected part scrap \(\$\{WEIGHT_UNIT\}\)`/.test(fett),
+    "the weight is still labelled only as a melt weight"
+  );
+  check(
+    "...and says it is the figure the batch no longer asks for",
+    /batch no longer asks for it when it is closed/.test(fett),
+    "nothing connects it to the box that was removed from Complete Batch"
+  );
+  check(
+    "a pile another line already works is not offered twice",
+    /other\.partId === line\.partId &&\s*\n?\s*other\.source === o\.value/.test(fett),
+    "the same pile could be counted twice"
+  );
+  check(
+    "...and each added line gets a key of its own",
+    /\$\{lineSeq\.current\+\+\}/.test(fett),
+    "two lines of one part could share a key and be edited together"
+  );
+  check(
+    "...and searches the part code as well as the name",
+    /keywords: `\$\{p\.partCode\} \$\{p\.name\}`/.test(fett),
+    "the code cannot be searched for on the fettling sheet"
+  );
+
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+  check(
+    "the Castings Poured picker is the searchable one",
+    /<SearchSelect\s+label="Add a part"/.test(src),
+    "the part picker is still a plain <select>"
+  );
+  check(
+    "...and the part code is on the label and searchable",
+    /label: `\$\{part\.partCode\} - \$\{part\.name\}/.test(src) &&
+      /keywords: `\$\{part\.partCode\} \$\{part\.name\}`/.test(src),
+    "the code cannot be searched for"
+  );
+  check(
+    "a blank selection cannot add a line",
+    /onChange=\{\(value\) => \{\s*\n?\s*if \(value\) addPartLine\(value\);/.test(src),
+    "clearing the box would try to add an empty part"
+  );
+}
+
+console.log("\nthe runner & riser box suggests what the drawing says");
+{
+  /* One casting's gating is what the mould takes less what the customer gets */
+  const PART = { weightPerPiece: 817, pouringWeight: 1650 };
+  const perPiece = expectedScrapOf(PART);
+  check("the gating is the difference between the two weights", perPiece === 833);
+  check(
+    "a line's suggestion is that times the count",
+    (perPiece ?? 0) * 7 === 5831
+  );
+  check(
+    "a part with no pouring weight suggests nothing",
+    expectedScrapOf({ weightPerPiece: 817, pouringWeight: null }) === null
+  );
+  check(
+    "...and weights entered the wrong way round suggest nothing either",
+    expectedScrapOf({ weightPerPiece: 1650, pouringWeight: 817 }) === null
+  );
+
+  const fett = readFileSync("app/(dashboard)/fettling/page.tsx", "utf8");
+  check(
+    "the runner box prints the expected figure",
+    /About \{formatWeight\(runnerExpected\)\} expected/.test(fett),
+    "nothing is suggested under the runner weight"
+  );
+  check(
+    "...worked from the part, not from a second opinion about it",
+    /expectedScrapOf\(\{/.test(fett),
+    "the gating weight is being recomputed by hand"
+  );
+  check(
+    "...and nothing at all when the part has no pouring weight",
+    /runnerExpected !== null && \(\(\) =>/.test(fett),
+    "a part with no drawing weight would show a guess"
+  );
+  check(
+    "...shown, never filled in",
+    !/runnerRaiserWeight: String\(runnerExpected/.test(fett),
+    "a calculated figure would be saved as a weighed one"
+  );
+}
+
+console.log(
+  `\n${passed} passed, ${failures.length} failed` +
+    (failures.length ? `\n\n  ${failures.join("\n  ")}` : "")
+);
+process.exit(failures.length ? 1 : 0);

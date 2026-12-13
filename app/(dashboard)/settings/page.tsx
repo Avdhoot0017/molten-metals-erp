@@ -93,6 +93,13 @@ interface ActivityTypeRow {
    * fettling shop instead of at the furnace. See the ActivityType model.
    */
   judgesRejects: boolean;
+  /**
+   * True for the process that cuts the gating system off - riser cutting.
+   * Only that process's sheet asks for a runner & riser weight; every other
+   * bench removes no gating, so a figure there would be stock no casting
+   * produced. See the ActivityType model.
+   */
+  cutsRunnerRaiser: boolean;
 }
 
 interface UserData {
@@ -1976,7 +1983,12 @@ export default function SettingsPage() {
 
   const handleUpdateActivity = async (
     id: string,
-    patch: { name?: string; isActive?: boolean; judgesRejects?: boolean }
+    patch: {
+      name?: string;
+      isActive?: boolean;
+      judgesRejects?: boolean;
+      cutsRunnerRaiser?: boolean;
+    }
   ) => {
     setActivityBusy(true);
     setActivityError(null);
@@ -2116,6 +2128,33 @@ export default function SettingsPage() {
                   }
                 />
                 Judges rejects
+              </label>
+
+              {/*
+                * Which bench cuts the runner & riser off.
+                *
+                * Riser cutting, normally. The gating system comes off once, at
+                * one bench, and it is weighed there because that is where it
+                * lands - so that is the only sheet with the field on it.
+                * Nothing ticked here means no sheet asks, and the weight
+                * cannot be recorded at all.
+                */}
+              <label
+                className="flex cursor-pointer items-center gap-2 text-sm text-[var(--muted-foreground)]"
+                title="The runner & riser is cut off at this process - normally riser cutting. Its sheet is the one that asks for the weight, which goes into runner & riser scrap stock."
+              >
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 cursor-pointer accent-[var(--primary)]"
+                  checked={activity.cutsRunnerRaiser}
+                  disabled={activityBusy}
+                  onChange={(e) =>
+                    void handleUpdateActivity(activity.id, {
+                      cutsRunnerRaiser: e.target.checked,
+                    })
+                  }
+                />
+                Cuts runner &amp; riser
               </label>
 
               <Badge variant={activity.isActive ? "success" : "default"}>

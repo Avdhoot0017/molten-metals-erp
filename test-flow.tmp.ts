@@ -80,12 +80,44 @@ async function main() {
   const stockBefore = await stockSnapshot();
   const stagesBefore = await stageSnapshot();
 
-  const furnace = await prisma.furnace.findFirst({ where: { isActive: true } });
+  /*
+   * A furnace with room for two more heats.
+   *
+   * The app refuses a fourth batch on a furnace that already has three open,
+   * which is a real rule and not something to work around - but it is about
+   * the plant's own work in progress, and taking the first active furnace
+   * meant this run failed whenever the shop happened to have three heats
+   * going. Picks one that is genuinely free instead.
+   */
+  const furnace = await (async () => {
+    const candidates = await prisma.furnace.findMany({ where: { isActive: true } });
+    for (const option of candidates) {
+      const open = await prisma.productionRecord.count({
+        where: { furnaceId: option.id, status: { not: "COMPLETED" } },
+      });
+      if (open === 0) return { row: option, borrowed: false };
+    }
+    /*
+     * Every furnace is busy, so the test brings its own.
+     *
+     * This plant runs one bhatti and had three heats going, so there was no
+     * free one to pour a test batch on - and completing one of the shop's own
+     * heats to make room is not this script's business. Created here and
+     * deleted in cleanup, after the test batches that stand on it.
+     */
+    const made = await prisma.furnace.create({
+      data: { name: `TESTRR furnace ${Date.now()}`, isActive: true },
+    });
+    return { row: made, borrowed: true };
+  })();
   const lm9 = await prisma.alloyGrade.findFirstOrThrow({ where: { name: "LM9" } });
   const decoring = await prisma.activityType.findFirstOrThrow({ where: { name: "De Coring" } });
   const riser = await prisma.activityType.findFirstOrThrow({ where: { name: "Riser Cutting" } });
   const employee = await prisma.employee.findFirstOrThrow({ where: { isActive: true } });
   const decoringWas = decoring.judgesRejects;
+  const riserCutsWas = riser.cutsRunnerRaiser;
+  /** Ingot lent to the test so two heats can be charged; see below. */
+  const LENT_INGOT = 150_000;
 
   // Fixtures, all removed at the end
   const created = { parts: [] as string[], batches: [] as string[], activities: [] as string[] };
@@ -98,6 +130,13 @@ async function main() {
         judgesRejects: true,
       });
       check("De Coring can be ticked as judging rejects", r.status === 200, JSON.stringify(r.body));
+    }
+    {
+      const r = await call(admin, "/api/activity-types", "PUT", {
+        id: riser.id,
+        cutsRunnerRaiser: true,
+      });
+      check("Riser Cutting can be ticked as cutting the runner", r.status === 200, JSON.stringify(r.body));
     }
 
     // CORED: fettling-free route, decoring second so "first step" and "judging
@@ -131,9 +170,27 @@ async function main() {
       if (plainId) created.parts.push(plainId);
     }
 
+    /*
+     * Enough ingot to charge two heats with.
+     *
+     * The restored database holds whatever LM9 ingot the plant happens to have
+     * - 20 kg on the day this was written, which is less than two 30 kg
+     * charges, so the second heat could not be created at all and the whole
+     * cored-heat half of this run was skipped. Lent here and taken back in
+     * cleanup, so the plant's own figure is the same at both ends.
+     */
+    await prisma.inventory.update({
+      where: { type: "INGOT_LM9" },
+      data: { quantity: { increment: LENT_INGOT } },
+    });
+    check("ingot lent to the test so two heats can be charged", true);
+    if (furnace.borrowed) {
+      check(`a test furnace was created (${furnace.row.name})`, true);
+    }
+
     const newBatch = async () => {
       const r = await call(prod, "/api/production", "POST", {
-        furnaceId: furnace!.id,
+        furnaceId: furnace.row.id,
         resultGradeId: lm9.id,
         operatorId: employee.id,
         charges: [{ gradeId: lm9.id, form: "INGOT", weight: 30000 }],
@@ -149,6 +206,20 @@ async function main() {
      *    the rejects - and the runner has left the screen entirely.
      * ----------------------------------------------------------------- */
     console.log("\na plain heat (no decoring in it)");
+    /*
+     * Measured as a difference, not an absolute.
+     *
+     * These lines hold whatever the plant has booked - 109.8 kg of rejected
+     * LM9 and 2 kg of spillage, both from batch 26L08, the day this was
+     * written. Asserting they equal the test's own figures was asserting that
+     * nobody had used the app, and it broke the moment somebody did.
+     */
+    const spillageBefore =
+      (await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } }))
+        ?.quantity ?? 0;
+    const rejectedPartBefore =
+      (await prisma.inventory.findUnique({ where: { type: "REJECTED_PART_LM9" } }))
+        ?.quantity ?? 0;
     const plainBatch = await newBatch();
     {
       const r = await call(prod, `/api/production/${plainBatch}`, "PATCH", {
@@ -171,10 +242,20 @@ async function main() {
       const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: plainBatch } });
       eq("spillage is stored on its own", rec.spillageScrap, 3000);
       eq("pigging is stored on its own", rec.piggingScrap, 4000);
+      /*
+       * Pigged metal came OUT of the furnace, so the leftover goes down by it.
+       * 5 kg was left with the castings, 4 kg was pigged into stock, so 1 kg
+       * is still in the bhatti for the next heat to be charged with.
+       */
+      eq("the pigging comes out of the furnace leftover", rec.metalRemaining, 1000);
       eq("the runner figure was left at nothing", rec.runnerRaiserScrap, 0);
       eq("total scrap counts both", rec.totalScrap, 3000 + 4000 + 2000);
       const spill = await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } });
-      eq("spillage stock got the SUM of the two", kg(spill?.quantity ?? 0), kg(7000));
+      eq(
+        "spillage stock got the SUM of the two",
+        kg((spill?.quantity ?? 0) - spillageBefore),
+        kg(7000)
+      );
       const runner = await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } });
       eq("runner stock got nothing from the batch", kg(runner?.quantity ?? 0), 0);
     }
@@ -189,7 +270,7 @@ async function main() {
       });
       eq(
         "the 2 kg entered at the castings stage is in stock exactly once",
-        kg(rej?.quantity ?? 0),
+        kg((rej?.quantity ?? 0) - rejectedPartBefore),
         2
       );
       const books = await prisma.inventoryLog.findMany({
@@ -214,7 +295,11 @@ async function main() {
       const rej = await prisma.inventory.findUnique({
         where: { type: "REJECTED_PART_LM9" },
       });
-      eq("a corrected weight moves only the difference", kg(rej?.quantity ?? 0), 2.5);
+      eq(
+        "a corrected weight moves only the difference",
+        kg((rej?.quantity ?? 0) - rejectedPartBefore),
+        2.5
+      );
     }
     // A runner weight sent from an OPEN batch is refused on its merits
     const openBatch = await newBatch();
@@ -251,6 +336,101 @@ async function main() {
         runnerRaiserScrap: 0,
       });
       check("echoing the stored runner figure is allowed", r.status === 200, JSON.stringify(r.body));
+    }
+
+    /* ----------------------------------------------------------------- *
+     * 1b. Pigging comes out of the furnace.
+     *
+     * On a batch of its own, because the leftover is typed explicitly at the
+     * castings stage and stands as typed - so any later correction there is
+     * a new starting point, and mixing the two in one batch measures nothing.
+     * ----------------------------------------------------------------- */
+    console.log("\npigging comes out of the furnace leftover");
+    const pigBatch = await newBatch();
+    {
+      await call(prod, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "parts",
+        items: [{ partId: plainId, quantityProduced: 4, goodParts: 4 }],
+        rejectedPartScrap: 0,
+        metalRemaining: 5000,
+      });
+      const r = await call(prod, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "complete",
+        spillageScrap: 0,
+        piggingScrap: 4000,
+      });
+      check("the heat closes with 4 kg pigged", r.status === 200, JSON.stringify(r.body));
+      const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("5 kg left, 4 kg pigged, 1 kg still in the bhatti", rec.metalRemaining, 1000);
+      eq("...and the 4 kg is stored as pigging", rec.piggingScrap, 4000);
+    }
+    /*
+     * Saving the same close again must land on the same leftover.
+     *
+     * This is the kind of subtraction that goes wrong on the second save:
+     * taking the pigging off the stored figure every time would walk the
+     * furnace down to nothing over a few corrections. Re-closing a completed
+     * batch is an amendment, so the admin does it.
+     */
+    {
+      const r = await call(admin, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "complete",
+        spillageScrap: 0,
+        piggingScrap: 4000,
+      });
+      check("the same close can be saved twice", r.status === 200, JSON.stringify(r.body));
+      const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("...and the leftover has not moved", rec.metalRemaining, 1000);
+    }
+    {
+      const r = await call(admin, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "complete",
+        spillageScrap: 0,
+        piggingScrap: 1000,
+      });
+      check("the pigging can be corrected down", r.status === 200, JSON.stringify(r.body));
+      const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("...and the leftover is re-worked from the 5 kg", rec.metalRemaining, 4000);
+    }
+    {
+      const r = await call(admin, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "complete",
+        spillageScrap: 0,
+        piggingScrap: 9000,
+      });
+      eq("more pigged than the furnace held is refused", r.status, 400);
+      check(
+        "...and says how much there was",
+        String(r.body.error).includes("left in the furnace"),
+        String(r.body.error)
+      );
+      const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("...and nothing was changed by the refusal", rec.metalRemaining, 4000);
+      eq("...nor the pigging", rec.piggingScrap, 1000);
+    }
+    /*
+     * The leftover typed at the castings stage stands as typed.
+     *
+     * It is entered while looking into the bhatti, before anything has been
+     * pigged out of it, so it is not adjusted underneath whoever typed it -
+     * and the pigging is then taken off that new figure.
+     */
+    {
+      await call(admin, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "parts",
+        items: [{ partId: plainId, quantityProduced: 4, goodParts: 4 }],
+        metalRemaining: 6000,
+      });
+      const rec = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("a leftover typed at the castings stage is taken as given", rec.metalRemaining, 6000);
+      const r = await call(admin, `/api/production/${pigBatch}`, "PATCH", {
+        stage: "complete",
+        spillageScrap: 0,
+        piggingScrap: 2000,
+      });
+      check("...and closing takes the pigging off it", r.status === 200, JSON.stringify(r.body));
+      const after = await prisma.productionRecord.findUniqueOrThrow({ where: { id: pigBatch } });
+      eq("...leaving 5 kg in the furnace", after.metalRemaining, 5000);
     }
 
     /* ----------------------------------------------------------------- *
@@ -313,6 +493,63 @@ async function main() {
       (await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } }))?.quantity ?? 0;
     const rejectedBefore =
       (await prisma.inventory.findUnique({ where: { type: "REJECTED_PART_LM9" } }))?.quantity ?? 0;
+
+    /*
+     * A runner weight on a bench that cuts no gating.
+     *
+     * The field is not on that sheet at all, but the screen is not the only
+     * way in - and this figure goes straight into stock, so a weight from the
+     * decoring sheet would be runner & riser metal no casting produced.
+     */
+    {
+      const r = await call(fett, "/api/fettling", "POST", {
+        employeeId: employee.id,
+        activityTypeId: decoring.id,
+        date: today,
+        items: [
+          {
+            partId: coredId,
+            partsCompleted: 1,
+            partsRejected: 0,
+            source: `STEP:${decoreStep.id}`,
+            runnerRaiserWeight: 5000,
+          },
+        ],
+      });
+      eq("a runner weight on the decoring sheet is refused", r.status, 400);
+      check(
+        "...and names the bench that does cut it",
+        String(r.body.error).includes("Riser Cutting"),
+        String(r.body.error)
+      );
+      const runner = await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } });
+      eq("nothing was booked by the refusal", kg((runner?.quantity ?? 0) - runnerBefore), 0);
+    }
+
+    // A zero is not a weight - it says nothing came off, true at every bench
+    {
+      const r = await call(fett, "/api/fettling", "POST", {
+        employeeId: employee.id,
+        activityTypeId: decoring.id,
+        date: today,
+        items: [
+          {
+            partId: coredId,
+            partsCompleted: 0,
+            partsRejected: 0,
+            source: `STEP:${decoreStep.id}`,
+            runnerRaiserWeight: 0,
+          },
+        ],
+      });
+      check(
+        "a zero runner weight is not treated as a weight",
+        !String(r.body.error ?? "").includes("Riser Cutting"),
+        String(r.body.error)
+      );
+      const id = String((r.body.data as { id: string } | undefined)?.id ?? "");
+      if (id) created.activities.push(id);
+    }
 
     // Riser cutting on the good queue: this is where the runner comes off
     {
@@ -402,6 +639,67 @@ async function main() {
         2
       );
     }
+    /*
+     * One sheet, both piles of the same part.
+     *
+     * The bench decores the good castings and the rejected ones in the same
+     * shift. They are two jobs with two outcomes - one goes on down the route,
+     * the other to the melt - so they are two lines, counted apart, and the
+     * day has to be writable in one entry.
+     */
+    const employee3 = await prisma.employee.findFirst({
+      where: { isActive: true, id: { notIn: [employee.id, employee2.id] } },
+    });
+    if (employee3) {
+      const before = await prisma.partStage.findMany({ where: { partId: coredId } });
+      const was = (k: string) => before.find((s) => s.stageKey === k)?.quantity ?? 0;
+      const goodWaiting = was(`STEP:${decoreStep.id}`);
+
+      const r = await call(fett, "/api/fettling", "POST", {
+        employeeId: employee3.id,
+        activityTypeId: decoring.id,
+        date: today,
+        items: [
+          {
+            partId: coredId,
+            partsCompleted: 2,
+            partsRejected: 0,
+            source: `STEP:${decoreStep.id}`,
+          },
+          {
+            partId: coredId,
+            partsCompleted: 0,
+            partsRejected: 0,
+            source: `REJECT:${decoreStep.id}`,
+          },
+        ],
+      });
+      const id = String((r.body.data as { id: string } | undefined)?.id ?? "");
+      check(
+        "both piles of one part go on a single sheet",
+        r.status === 201 && !!id,
+        JSON.stringify(r.body)
+      );
+      if (id) created.activities.push(id);
+      const rows = await prisma.fettlingActivityItem.findMany({
+        where: { activityId: id },
+        select: { routeStepId: true, rejectFromStepId: true, partsCompleted: true },
+      });
+      eq("...as two separate lines", rows.length, 2);
+      check(
+        "...one on the route queue and one on the reject pile",
+        rows.some((x) => x.routeStepId === decoreStep.id && !x.rejectFromStepId) &&
+          rows.some((x) => x.rejectFromStepId === decoreStep.id),
+        JSON.stringify(rows)
+      );
+      const after = await prisma.partStage.findMany({ where: { partId: coredId } });
+      const at = (k: string) => after.find((s) => s.stageKey === k)?.quantity ?? 0;
+      eq(
+        "...and only the good queue moved",
+        at(`STEP:${decoreStep.id}`),
+        goodWaiting - 2
+      );
+    }
     {
       const r = await call(fett, "/api/fettling", "POST", {
         employeeId: employee2.id,
@@ -419,6 +717,20 @@ async function main() {
       });
       check("working more than the pile holds is refused", r.status >= 400, JSON.stringify(r.body));
     }
+  } catch (error) {
+    /*
+     * A throw used to vanish.
+     *
+     * The finally block below prints the tally and exits, so an exception
+     * halfway through - a fixture that could not be created, say - ended the
+     * run looking like a clean pass with fewer lines. Recorded as a failure
+     * instead, which is what it is.
+     */
+    check(
+      "the run reached the end without throwing",
+      false,
+      error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error)
+    );
   } finally {
     /* ----------------------------------------------------------------- *
      * Put everything back. The restored production data must not notice
@@ -445,6 +757,20 @@ async function main() {
       data: { judgesRejects: decoringWas },
     });
     check(`De Coring's tick restored to ${decoringWas}`, true);
+    await prisma.activityType.update({
+      where: { id: riser.id },
+      data: { cutsRunnerRaiser: riserCutsWas },
+    });
+    check(`Riser Cutting's tick restored to ${riserCutsWas}`, true);
+    await prisma.inventory.update({
+      where: { type: "INGOT_LM9" },
+      data: { quantity: { decrement: LENT_INGOT } },
+    });
+    check("the lent ingot taken back", true);
+    if (furnace.borrowed) {
+      await prisma.furnace.delete({ where: { id: furnace.row.id } });
+      check("the test furnace removed", true);
+    }
 
     const stockAfter = await stockSnapshot();
     const drift: string[] = [];

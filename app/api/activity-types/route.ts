@@ -49,7 +49,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { name, judgesRejects } = await request.json();
+    const { name, judgesRejects, cutsRunnerRaiser } = await request.json();
     if (!name?.trim()) {
       return NextResponse.json(
         { error: "Activity name is required" },
@@ -80,6 +80,9 @@ export async function POST(request: NextRequest) {
         // Whether this is the process that decides a casting is good -
         // decoring. Off unless asked for; see the ActivityType model.
         judgesRejects: judgesRejects === true,
+        // Whether this is the bench that cuts the gating system off - riser
+        // cutting. Off unless asked for; see the ActivityType model.
+        cutsRunnerRaiser: cutsRunnerRaiser === true,
       },
     });
 
@@ -107,7 +110,8 @@ export async function PUT(request: NextRequest) {
       );
     }
 
-    const { id, name, isActive, judgesRejects } = await request.json();
+    const { id, name, isActive, judgesRejects, cutsRunnerRaiser } =
+      await request.json();
     if (!id) {
       return NextResponse.json({ error: "Activity ID is required" }, { status: 400 });
     }
@@ -165,6 +169,15 @@ export async function PUT(request: NextRequest) {
          */
         ...(judgesRejects !== undefined
           ? { judgesRejects: judgesRejects === true }
+          : {}),
+        /*
+         * Ticking this makes the runner & riser weight askable on this
+         * process's sheet. Unticking it hides the field from new entries; a
+         * weight already recorded against this process stays, and so does the
+         * stock it booked - the metal was really cut off and really weighed.
+         */
+        ...(cutsRunnerRaiser !== undefined
+          ? { cutsRunnerRaiser: cutsRunnerRaiser === true }
           : {}),
       },
     });

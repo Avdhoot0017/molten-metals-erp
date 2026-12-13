@@ -22,6 +22,11 @@ export interface ActivityType {
   name: string;
   isActive: boolean;
   sortOrder: number;
+  /** Decides whether a casting is good - decoring. See lib/parts.ts. */
+  judgesRejects?: boolean;
+  /** Cuts the gating system off - riser cutting. The one sheet that asks
+   * for a runner & riser weight. */
+  cutsRunnerRaiser?: boolean;
 }
 
 export interface Employee {
