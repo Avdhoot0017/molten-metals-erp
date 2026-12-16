@@ -56,7 +56,7 @@ function batchMovements(batch: {
   }>;
   runnerRaiserScrap: number;
   spillageScrap: number;
-  /** Metal poured into pigs. Same stock line as spillage, counted apart. */
+  /** Metal poured into pigs, on its own stock line so it can be charged back. */
   piggingScrap?: number;
   rejectedPartScrap: number;
 }): Map<AluminumType, number> {
@@ -84,10 +84,17 @@ function batchMovements(batch: {
   const grade = gradeName(batch.ingotGrade as AluminumType);
   const made: Record<string, number> = {
     RUNNER_RAISER: batch.runnerRaiserScrap,
-    // Spillage and pigging are one stock line. They are weighed apart because
-    // the foundry counts them apart - one is spilt, the other is a decision
-    // about surplus metal - but both come back as spillage scrap.
-    SPILLAGE: batch.spillageScrap + (batch.piggingScrap ?? 0),
+    SPILLAGE: batch.spillageScrap,
+    /*
+     * Pigs are their own material now.
+     *
+     * They shared the spillage line while both were just "metal that never
+     * reached a mould". They are not the same thing to melt: spillage is spilt
+     * and dirty, a pig is clean metal cast on purpose - and the foundry
+     * charges pigs back deliberately, which it cannot do if they are mixed
+     * into spillage.
+     */
+    PIGGING: batch.piggingScrap ?? 0,
     REJECTED_PART: batch.rejectedPartScrap,
   };
   for (const form of SCRAP_FORMS) {
@@ -1194,10 +1201,10 @@ async function completeBatch(
    *
    * Surplus metal ladled out and cast into pigs is metal that was in the
    * bhatti a moment ago and is now on the floor as stock - so it cannot still
-   * be in the bhatti. It was being counted in both places: booked into
-   * spillage stock AND left standing as the leftover, which the next heat is
-   * charged with. 100 kg left with 50 kg pigged became 50 kg of stock and a
-   * full 100 kg carried forward, inventing 50 kg of metal every time.
+   * be in the bhatti. It was being counted in both places: booked into stock
+   * AND left standing as the leftover, which the next heat is charged with.
+   * 100 kg left with 50 kg pigged became 50 kg of stock and a full 100 kg
+   * carried forward, inventing 50 kg of metal every time.
    *
    * Only when the leftover is not itself being typed. The castings stage and
    * an amendment both put that figure on screen, and a number somebody has
@@ -1326,11 +1333,8 @@ async function completeBatch(
   {
     const reductions = [
       { form: "RUNNER_RAISER" as const, was: record.runnerRaiserScrap, now: runnerRaiserScrapNum },
-      {
-        form: "SPILLAGE" as const,
-        was: record.spillageScrap + record.piggingScrap,
-        now: spillageScrapNum + piggingScrapNum,
-      },
+      { form: "SPILLAGE" as const, was: record.spillageScrap, now: spillageScrapNum },
+      { form: "PIGGING" as const, was: record.piggingScrap, now: piggingScrapNum },
       { form: "REJECTED_PART" as const, was: record.rejectedPartScrap, now: rejectedPartScrapNum },
     ];
     for (const r of reductions) {
@@ -1449,12 +1453,15 @@ async function completeBatch(
         already: record.runnerRaiserScrap,
       },
       {
-        // Spillage and pigging share a stock line - both are metal that never
-        // reached a mould. They are weighed apart only so the batch can say
-        // which was which.
         type: materialType("SPILLAGE", batchGrade),
-        amount: spillageScrapNum + piggingScrapNum,
-        already: record.spillageScrap + record.piggingScrap,
+        amount: spillageScrapNum,
+        already: record.spillageScrap,
+      },
+      {
+        // Its own line, so a later heat can be charged with pigs by name
+        type: materialType("PIGGING", batchGrade),
+        amount: piggingScrapNum,
+        already: record.piggingScrap,
       },
       {
         type: materialType("REJECTED_PART", batchGrade),

@@ -297,7 +297,7 @@ interface ProductionRecord {
   rejectedParts: number;
   runnerRaiserScrap: number;
   spillageScrap: number;
-  /** Metal poured into pigs. Same stock line as spillage, counted apart. */
+  /** Metal poured into pigs. Its own stock line, charged back by name. */
   piggingScrap: number;
   rejectedPartScrap: number;
   totalScrap: number;
@@ -1623,10 +1623,11 @@ export default function ProductionPage() {
       /*
        * Spillage and pigging: the two figures this stage exists to collect.
        *
-       * Both are metal that never reached a mould and both land on the same
-       * spillage stock line - they are asked for separately because the
-       * foundry counts them separately, one being waste and the other a
-       * decision about surplus metal.
+       * Both are metal that never reached a mould, and each lands on its own
+       * stock line. Spillage is waste - spilt, dirty, whatever it picked up.
+       * A pig is clean metal cast on purpose, which a later heat is charged
+       * with by name, so the two cannot share a line without the furnace
+       * losing track of which it is melting.
        */
       spillageScrap: parseWeightInput(formData.spillageScrap),
       piggingScrap: parseWeightInput(formData.piggingScrap),
@@ -3816,7 +3817,7 @@ export default function ProductionPage() {
                   className="h-12"
                 />
                 <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
-                  Goes into spillage stock with the figure beside it
+                  Goes into pigging stock, ready to charge into a later heat
                 </p>
                 {/*
                   * Pigged metal leaves the furnace, so the leftover goes down
@@ -4415,7 +4416,11 @@ export default function ProductionPage() {
             label: string;
             used: number;
             made: number;
-            field: "runnerRaiserScrap" | "spillageScrap" | "rejectedPartScrap";
+            field:
+              | "runnerRaiserScrap"
+              | "spillageScrap"
+              | "piggingScrap"
+              | "rejectedPartScrap";
           }> = [
             {
               label: "Runner & Raiser",
@@ -4424,14 +4429,28 @@ export default function ProductionPage() {
               field: "runnerRaiserScrap",
             },
             {
-              // One stock line for the two figures - pigging has no line of
-              // its own, which is the point of folding it in here rather than
-              // adding a row that would never reconcile against inventory.
-              label:
-                selectedRecord.piggingScrap > 0 ? "Spillage + pigging" : "Spillage",
+              label: "Spillage",
               used: selectedRecord.spillageScrapUsed,
-              made: selectedRecord.spillageScrap + selectedRecord.piggingScrap,
+              made: selectedRecord.spillageScrap,
               field: "spillageScrap",
+            },
+            {
+              /*
+               * Pigging has its own stock line now, so it gets its own row.
+               *
+               * What was CHARGED comes off the charge lines rather than a
+               * stored column: the legacy *ScrapUsed columns were written
+               * before pigs were a material and have no field for them, and
+               * inventing one would mean a column that is 0 for every batch
+               * ever recorded. The charge lines know, and they are what moved
+               * the stock.
+               */
+              label: "Pigging",
+              used: (selectedRecord.charges ?? [])
+                .filter((line) => line.form === "PIGGING" && !line.fromHeel)
+                .reduce((sum, line) => sum + line.weight, 0),
+              made: selectedRecord.piggingScrap,
+              field: "piggingScrap",
             },
             {
               label: "Rejected Part",

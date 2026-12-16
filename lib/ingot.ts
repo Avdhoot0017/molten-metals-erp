@@ -105,11 +105,12 @@ export function gradeNameProblem(raw: string): string | null {
   return null;
 }
 
-/** The form metal is held in: fresh ingot, or one of the three scrap streams. */
+/** The form metal is held in: fresh ingot, or one of the scrap streams. */
 export type MaterialForm =
   | "INGOT"
   | "RUNNER_RAISER"
   | "SPILLAGE"
+  | "PIGGING"
   | "REJECTED_PART";
 
 export interface MaterialFormSpec {
@@ -140,6 +141,23 @@ export const MATERIAL_FORMS: MaterialFormSpec[] = [
     isScrap: true,
   },
   {
+    /*
+     * Surplus metal deliberately poured into pigs, so it can be charged into
+     * a later heat.
+     *
+     * It shared the spillage line to begin with - both are metal that never
+     * reached a mould - but they are not the same material. Spillage is spilt:
+     * dirty, oxidised, whatever it picked up off the floor. A pig is clean
+     * metal cast on purpose, in a known shape and a known weight, and the
+     * foundry charges it back deliberately. Holding them apart lets the heat
+     * say which it is actually melting.
+     */
+    form: "PIGGING",
+    label: "Pigging",
+    description: "Surplus metal cast into pigs, to be re-melted",
+    isScrap: true,
+  },
+  {
     form: "REJECTED_PART",
     label: "Rejected Part",
     description: "Castings failed at inspection",
@@ -147,7 +165,7 @@ export const MATERIAL_FORMS: MaterialFormSpec[] = [
   },
 ];
 
-/** Every form except fresh ingot - the three scrap streams. */
+/** Every form except fresh ingot - the scrap streams. */
 export type ScrapForm = Exclude<MaterialForm, "INGOT">;
 
 export interface ScrapFormSpec extends MaterialFormSpec {

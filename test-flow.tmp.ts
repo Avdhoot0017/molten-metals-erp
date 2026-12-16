@@ -217,6 +217,9 @@ async function main() {
     const spillageBefore =
       (await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } }))
         ?.quantity ?? 0;
+    const piggingBefore =
+      (await prisma.inventory.findUnique({ where: { type: "PIGGING_LM9" } }))
+        ?.quantity ?? 0;
     const rejectedPartBefore =
       (await prisma.inventory.findUnique({ where: { type: "REJECTED_PART_LM9" } }))
         ?.quantity ?? 0;
@@ -250,11 +253,24 @@ async function main() {
       eq("the pigging comes out of the furnace leftover", rec.metalRemaining, 1000);
       eq("the runner figure was left at nothing", rec.runnerRaiserScrap, 0);
       eq("total scrap counts both", rec.totalScrap, 3000 + 4000 + 2000);
+      /*
+       * Each figure lands on its own stock line.
+       *
+       * They shared the spillage line to begin with. A pig is clean metal cast
+       * on purpose and charged back into a later heat by name, which cannot be
+       * done while it is mixed into the spillage the floor was swept for.
+       */
       const spill = await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } });
       eq(
-        "spillage stock got the SUM of the two",
+        "spillage stock got the spillage only",
         kg((spill?.quantity ?? 0) - spillageBefore),
-        kg(7000)
+        kg(3000)
+      );
+      const pigs = await prisma.inventory.findUnique({ where: { type: "PIGGING_LM9" } });
+      eq(
+        "pigging stock got the pigging, on its own line",
+        kg((pigs?.quantity ?? 0) - piggingBefore),
+        kg(4000)
       );
       const runner = await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } });
       eq("runner stock got nothing from the batch", kg(runner?.quantity ?? 0), 0);
@@ -336,6 +352,54 @@ async function main() {
         runnerRaiserScrap: 0,
       });
       check("echoing the stored runner figure is allowed", r.status === 200, JSON.stringify(r.body));
+    }
+
+    /*
+     * The point of giving pigs their own line: charging them back.
+     *
+     * A pig is cast so it can be re-melted, which means a later heat has to be
+     * able to ask for it by name. While pigging was folded into spillage the
+     * furnace could only charge "spillage" and had no way to say which it was
+     * actually melting.
+     */
+    {
+      // Measured from here, not from the start of the run: the blocks between
+      // have booked spillage of their own
+      const spillNow =
+        (await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } }))
+          ?.quantity ?? 0;
+      const r = await call(prod, "/api/production", "POST", {
+        furnaceId: furnace.row.id,
+        resultGradeId: lm9.id,
+        operatorId: employee.id,
+        charges: [{ gradeId: lm9.id, form: "PIGGING", weight: 4000 }],
+      });
+      const id = String((r.body.data as { id: string } | undefined)?.id ?? "");
+      check("a heat can be charged with pigs", r.status === 201 && !!id, JSON.stringify(r.body));
+
+      const pigs = await prisma.inventory.findUnique({ where: { type: "PIGGING_LM9" } });
+      eq(
+        "...and the pigs leave pigging stock",
+        kg((pigs?.quantity ?? 0) - piggingBefore),
+        0
+      );
+      const spill = await prisma.inventory.findUnique({ where: { type: "SPILLAGE_LM9" } });
+      eq("...without touching spillage", kg((spill?.quantity ?? 0) - spillNow), 0);
+      const line = await prisma.productionCharge.findFirst({
+        where: { productionRecordId: id },
+        select: { form: true, weight: true },
+      });
+      eq("...recorded as a pigging charge line", line?.form, "PIGGING");
+
+      // Put it back, so the rest of the run starts where it expects to
+      const d = await call(admin, `/api/production/${id}`, "DELETE", {});
+      check("the test heat is removed again", d.status === 200, JSON.stringify(d.body));
+      const after = await prisma.inventory.findUnique({ where: { type: "PIGGING_LM9" } });
+      eq(
+        "...and deleting it returns the pigs",
+        kg((after?.quantity ?? 0) - piggingBefore),
+        kg(4000)
+      );
     }
 
     /* ----------------------------------------------------------------- *
