@@ -104,8 +104,13 @@ export function meltedFrom(item: {
  * casting. It used to be asked for when a production batch was closed, which
  * asked the furnace for a weight that does not exist until the fettling shop
  * has had the castings.
- * The alloy comes from the part - a casting drawing specifies one, which is
- * why the grade lives on the part rather than being asked for on every entry.
+ * The alloy comes from the HEAT the castings were poured from, not from the
+ * part. A drawing does specify an alloy, and the grade used to be read off the
+ * part master for that reason - but the furnace is what decides what the metal
+ * actually is. An LM6 part poured out of an LM9 heat yields LM9 runner, and
+ * booking it to LM6 put the next heat that re-melted it out of spec. So each
+ * line carries the grade it was booked under, and the part master is only the
+ * fallback for lines recorded before that was true.
  *
  * Returned as a net weight per material line, so an edit is the difference
  * between what the entry used to be responsible for and what it is now. That
@@ -113,6 +118,15 @@ export function meltedFrom(item: {
  * a changed weight, a changed part, and all of them at once without special
  * cases.
  */
+/** The grade a line's scrap belongs to: the heat's, or the part's if unknown. */
+export function scrapGradeOf(item: {
+  grade?: { name: string } | null;
+  gradeId?: string | null;
+  part: { alloyGrade: string };
+}): string {
+  return item.grade?.name ?? item.part.alloyGrade;
+}
+
 export function fettlingScrapMovements(
   items: Array<{
     partsRejected: number;
@@ -120,6 +134,12 @@ export function fettlingScrapMovements(
     rejectedWeight?: number | null;
     /** The runner & riser cut off this line's castings, weighed. */
     runnerRaiserWeight?: number | null;
+    /**
+     * The grade this line was booked under. Null on every line recorded
+     * before the column existed, and then the part master stands in - which
+     * is what those lines actually went to, so their stock stays put.
+     */
+    grade?: { name: string } | null;
     part: { weightPerPiece: number; alloyGrade: string };
   }>
 ): Map<AluminumType, number> {
@@ -131,9 +151,11 @@ export function fettlingScrapMovements(
   };
 
   for (const item of items) {
+    const grade = scrapGradeOf(item);
+
     // Rejected castings that went into the furnace, not onto a repair bench
     if (meltedFrom(item) > 0) {
-      add("REJECTED_PART", item.part.alloyGrade, rejectedScrapWeight(item));
+      add("REJECTED_PART", grade, rejectedScrapWeight(item));
     }
 
     /*
@@ -144,7 +166,7 @@ export function fettlingScrapMovements(
      * briefly in the same branch here, which would have silently thrown away
      * the runner weight of a clean day's work.
      */
-    add("RUNNER_RAISER", item.part.alloyGrade, item.runnerRaiserWeight ?? 0);
+    add("RUNNER_RAISER", grade, item.runnerRaiserWeight ?? 0);
   }
 
   return moves;

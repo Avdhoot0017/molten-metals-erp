@@ -1247,7 +1247,7 @@ export default function ProductionPage() {
    * The castings stage of a heat with no decoring in it, and an amendment,
    * where the admin holds the whole batch on one screen.
    */
-  const rejectedWeightHere = (showParts && !rejectsInFettling) || isAmending;
+  const rejectedWeightHere = (showParts || isAmending) && !rejectsInFettling;
   /** Castings that did not pass, across the batch - for the wording only. */
   const rejectedCount = partLines.reduce((sum, line) => {
     const qty = parseInt(line.quantityProduced) || 0;
@@ -1263,10 +1263,29 @@ export default function ProductionPage() {
    * at the moment a batch happens to be closed - it finds them one tray at a
    * time, as the castings are decored - so the weight belongs on the fettling
    * sheet, line by line, and not on a single box here. Amending is the one
-   * exception: that is an admin correcting a stored figure, whatever desk
-   * originally produced it.
+   * exception - but only where there is something for the admin to correct.
+   *
+   * A decored heat's rejects are weighed in the fettling shop, tray by tray,
+   * and never touch this record: the field is on no other screen for such a
+   * heat, so the stored figure is 0 and stays 0. Amend does not go through the
+   * closing stage's guard - it books whatever it is sent - so an editable box
+   * here is one an admin can type a real weight into, and that weight would
+   * double-book the same metal the fettling sheet already booked.
+   *
+   * It is still shown when a figure IS stored, which is every heat closed
+   * before the weight moved to fettling: that stock was booked against this
+   * record and has to stay correctable.
    */
-  const rejectedAtClosing = isAmending;
+  const storedRejectedPartScrap = editingRecord?.rejectedPartScrap ?? 0;
+  const rejectedAtClosing =
+    isAmending && (!rejectsInFettling || storedRejectedPartScrap > 0);
+  /**
+   * The same rule for the runner & riser, which is now always weighed in the
+   * fettling shop at riser cutting. A box reading 0 on a heat whose runner was
+   * weighed on the fettling sheet invites exactly the double count above.
+   */
+  const storedRunnerRaiserScrap = editingRecord?.runnerRaiserScrap ?? 0;
+  const runnerAtAmend = isAmending && storedRunnerRaiserScrap > 0;
   /**
    * Whether the closing screen shows the rejected weight back as a fact.
    *
@@ -1299,7 +1318,7 @@ export default function ProductionPage() {
   const heelAfterPigging =
     heelBeforePigging - parseWeightInput(formData.piggingScrap);
   const closingScrapBoxes =
-    2 + (isAmending ? 1 : 0) + (rejectedAtClosing || rejectedShownAtClosing ? 1 : 0);
+    2 + (runnerAtAmend ? 1 : 0) + (rejectedAtClosing || rejectedShownAtClosing ? 1 : 0);
 
   /**
    * The charge this batch had to work with, and what should be left of it.
@@ -3729,11 +3748,14 @@ export default function ProductionPage() {
                 * drawing or left at nothing. It is entered on the fettling
                 * sheet now, per part line.
                 *
-                * An admin amending a batch still sees it, because every heat
-                * closed before the change carries a real figure and the stock
-                * it booked has to stay correctable.
+                * An admin amending a batch sees it only when the batch
+                * actually carries a figure: every heat closed before the
+                * change does, and the stock it booked has to stay
+                * correctable. On a heat whose runner went on the fettling
+                * sheet the stored figure is 0, and an editable 0 here is a
+                * box an admin can double-book the same metal into.
                 */}
-              {isAmending && (
+              {runnerAtAmend && (
                 <div>
                   <Input
                     label="Runner & Raiser"

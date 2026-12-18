@@ -144,12 +144,22 @@ async function main() {
     let coredId = "";
     let plainId = "";
     {
+      /*
+       * Drawn as LM6, but every heat below pours it in LM9 - on purpose.
+       *
+       * Scrap carries the grade of the HEAT, not of the drawing, and while the
+       * two agreed here this suite could not tell the difference: the runner
+       * and reject assertions further down passed whichever grade the code
+       * picked. With them disagreeing, every one of them is now a regression
+       * test for the bug where an LM6 part poured out of an LM9 heat booked
+       * its LM9 runner to the LM6 line.
+       */
       const r = await call(admin, "/api/parts", "POST", {
         partCode: "TESTRR-CORED",
         name: "Test cored housing",
         weightPerPiece: 1000,
         pouringWeight: 1500,
-        alloyGrade: "LM9",
+        alloyGrade: "LM6",
         route: [riser.id, decoring.id],
       });
       coredId = String((r.body.data as { id: string } | undefined)?.id ?? "");
@@ -552,7 +562,19 @@ async function main() {
      * 3. The fettling shop: the runner, and the two decoring piles.
      * ----------------------------------------------------------------- */
     console.log("\nthe fettling shop");
+    /*
+     * The day this suite books its work on.
+     *
+     * One entry per employee per process per day is enforced, so this needs a
+     * day on which the real shop has booked nothing for the employees below.
+     * Only today and yesterday are writable at all - anything older or in the
+     * future is refused as a locked date - so if both are taken, clear the
+     * colliding entries rather than reaching further back.
+     */
     const today = new Date().toISOString().slice(0, 10);
+    const lm6RunnerBefore =
+      (await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM6" } }))
+        ?.quantity ?? 0;
     const runnerBefore =
       (await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } }))?.quantity ?? 0;
     const rejectedBefore =
@@ -636,6 +658,15 @@ async function main() {
       if (id) created.activities.push(id);
       const runner = await prisma.inventory.findUnique({ where: { type: "RUNNER_RAISER_LM9" } });
       eq("8.4 kg lands in runner & riser stock", kg((runner?.quantity ?? 0) - runnerBefore), 8.4);
+      // The part is drawn as LM6; the heat was LM9. The metal decides.
+      const nominal = await prisma.inventory.findUnique({
+        where: { type: "RUNNER_RAISER_LM6" },
+      });
+      eq(
+        "...and the part's own LM6 line got none of it",
+        kg((nominal?.quantity ?? 0) - lm6RunnerBefore),
+        0
+      );
       const log = await prisma.inventoryLog.findFirst({
         where: { type: "RUNNER_RAISER_LM9", referenceId: id },
       });

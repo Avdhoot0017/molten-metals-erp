@@ -224,6 +224,63 @@ check(
   ]),
   { RUNNER_RAISER_LM6: 8400, RUNNER_RAISER_LM9: 3100 }
 );
+/*
+ * The grade follows the HEAT, not the drawing.
+ *
+ * This is the bug these cover: an LM6 part poured out of an LM9 heat was
+ * booking LM9 runner to the LM6 line, which would put the next heat that
+ * re-melted it out of spec.
+ */
+check(
+  "the heat's grade wins over the part master",
+  scrap([
+    {
+      partsRejected: 0,
+      runnerRaiserWeight: 8400,
+      grade: { name: "LM9" },
+      part: part6,
+    },
+  ]),
+  { RUNNER_RAISER_LM9: 8400 }
+);
+check(
+  "rejects off that heat go to the heat's grade too",
+  scrap([
+    {
+      partsRejected: 2,
+      rejectedWeight: 1900,
+      runnerRaiserWeight: 8400,
+      grade: { name: "LM9" },
+      part: part6,
+    },
+  ]),
+  { REJECTED_PART_LM9: 1900, RUNNER_RAISER_LM9: 8400 }
+);
+check(
+  "no grade booked falls back to the part, so old lines stay put",
+  scrap([
+    { partsRejected: 0, runnerRaiserWeight: 8400, grade: null, part: part6 },
+  ]),
+  { RUNNER_RAISER_LM6: 8400 }
+);
+check(
+  "one part worked off two heats splits across both lines",
+  scrap([
+    {
+      partsRejected: 0,
+      runnerRaiserWeight: 8400,
+      grade: { name: "LM9" },
+      part: part6,
+    },
+    {
+      partsRejected: 0,
+      runnerRaiserWeight: 1600,
+      grade: { name: "LM25" },
+      part: part6,
+    },
+  ]),
+  { RUNNER_RAISER_LM9: 8400, RUNNER_RAISER_LM25: 1600 }
+);
 check(
   "two lines of the same alloy add up",
   scrap([
