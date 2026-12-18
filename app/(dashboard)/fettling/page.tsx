@@ -99,6 +99,17 @@ interface PartRef {
    * suggested and nothing is. See expectedScrapOf in lib/parts.ts.
    */
   pouringWeight?: number | null;
+  /** What the drawing nominally calls for. NOT what the scrap is booked to. */
+  alloyGrade?: string;
+  /**
+   * The resulting alloy of the last heat that poured this part.
+   *
+   * This - not alloyGrade - is what the scrap off these castings actually is.
+   * A part drawn as LM6 and poured out of an LM9 heat yields LM9 runner, and
+   * booking it to LM6 would put the next heat that re-melts it out of spec.
+   * Null for a part no heat has poured yet.
+   */
+  lastHeatGrade?: { id: string; name: string; date: string } | null;
   /** The stations this part passes through, in order. */
   routeSteps?: Array<{
     id: string;
@@ -123,6 +134,12 @@ interface ActivityItem {
   rejectedWeight: number | null;
   /** The runner & riser cut off this line's castings, in grams. */
   runnerRaiserWeight: number | null;
+  /**
+   * The alloy this line's scrap was booked to. Null on entries recorded
+   * before the grade was asked for; the part master stood in for those, and
+   * re-saving must not quietly move their stock to a different line.
+   */
+  gradeId: string | null;
   routeStepId: string | null;
   reworkQty: number;
   reworkFromStepId: string | null;
@@ -209,6 +226,15 @@ interface DraftLine {
    */
   runnerRaiserWeight: string;
   /**
+   * The alloy this line's scrap is booked to, as a grade id.
+   *
+   * Blank means "whatever the last heat poured this part in", which the server
+   * works out. It is overridable because a pile standing at a station can hold
+   * castings from more than one heat, and only the bench knows which it just
+   * worked.
+   */
+  gradeId: string;
+  /**
    * Which queue this work draws from: "STEP:<id>" for the route,
    * "REWORK:<id>" for repairing what a station rejected, or "REJECT:<id>" for
    * the castings the furnace rejected that are waiting on this station.
@@ -261,6 +287,13 @@ export default function FettlingPage() {
     }>
   >([]);
   const [parts, setParts] = React.useState<PartRef[]>([]);
+  /**
+   * The alloy master, for the per-line scrap grade.
+   *
+   * Only needed to let the bench override what the heat says, so it is read
+   * once with the other reference data rather than per line.
+   */
+  const [grades, setGrades] = React.useState<Array<{ id: string; name: string }>>([]);
 
   const [isPageLoading, setIsPageLoading] = React.useState(true);
   const [isSaving, setIsSaving] = React.useState(false);
@@ -348,14 +381,17 @@ export default function FettlingPage() {
   const loadFlow = React.useCallback(async () => {
     const ticket = flowRequest.next();
     try {
-      const [partsRes, stagesRes] = await Promise.all([
-        fetch("/api/parts"),
+      const [partsRes, stagesRes, gradesRes] = await Promise.all([
+        fetch("/api/parts?withLastHeat=1"),
         fetch("/api/parts/stages"),
+        fetch("/api/alloy-grades"),
       ]);
       const partsData = await partsRes.json();
       const stagesData = await stagesRes.json();
+      const gradesData = await gradesRes.json().catch(() => null);
       if (!flowRequest.isLatest(ticket)) return;
       if (stagesData.success) setStages(stagesData.data || []);
+      if (gradesData?.success) setGrades(gradesData.data || []);
       if (partsData.success) {
         const list = Array.isArray(partsData.data)
           ? partsData.data
@@ -850,6 +886,7 @@ export default function FettlingPage() {
           i.runnerRaiserWeight === null
             ? ""
             : weightToInput(i.runnerRaiserWeight),
+        gradeId: i.gradeId ?? "",
         source: queueKeyOf(i),
         reworkQty: i.reworkQty ? String(i.reworkQty) : "",
         returnTo: i.returnStepId ?? "",
@@ -910,6 +947,7 @@ export default function FettlingPage() {
           partsRejected: "",
           rejectedWeight: "",
           runnerRaiserWeight: "",
+          gradeId: "",
           source,
           reworkQty: "",
           returnTo: "",
@@ -1045,6 +1083,14 @@ export default function FettlingPage() {
           !cutsRunnerRaiser || l.runnerRaiserWeight.trim() === ""
             ? null
             : parseWeightInput(l.runnerRaiserWeight),
+        /*
+         * Which alloy this line's scrap belongs to.
+         *
+         * Blank means the bench did not override it, and the server uses the
+         * grade of the last heat that poured the part - the metal's grade, not
+         * the drawing's.
+         */
+        gradeId: l.gradeId || null,
         source: l.source || null,
         reworkQty: parseInt(l.reworkQty) || 0,
         returnTo: l.returnTo || null,
@@ -1942,10 +1988,10 @@ export default function FettlingPage() {
                         * It used to be asked for when a production batch was
                         * closed, which asked the furnace for a weight that
                         * does not exist yet - the runner is still attached to
-                        * the casting until it is cut, here. The alloy comes
-                        * from the part, so it is per line: a day covering an
-                        * LM6 part and an LM9 part feeds two different stock
-                        * lines.
+                        * the casting until it is cut, here. It is per line
+                        * because the grade follows the castings: a day
+                        * covering two parts feeds two different stock lines.
+                        * Which grade that is comes from the heat, below.
                         *
                         * Shown only on the sheet for the process ticked as
                         * cutting it. Still optional there: a job at that bench
@@ -2022,6 +2068,72 @@ export default function FettlingPage() {
                         )}
                       </div>
                       )}
+
+                      {/*
+                        * Which alloy this line's scrap is booked to.
+                        *
+                        * Scrap carries the grade of the HEAT it came off, not
+                        * the grade on the drawing. The two were assumed to be
+                        * the same and are not: a part drawn as LM6 poured out
+                        * of an LM9 heat yields LM9 runner, and booking it to
+                        * LM6 put the next heat that re-melted it out of spec.
+                        *
+                        * Shown, not hidden, because the records cannot be
+                        * certain: pieces are tracked by part and station, not
+                        * by heat, so a pile at a station may hold castings
+                        * from more than one. The default is the last heat that
+                        * poured the part, and the bench can say otherwise.
+                        */}
+                      {(cutsRunnerRaiser || toMelt > 0) && (() => {
+                        const booked =
+                          grades.find((g) => g.id === line.gradeId) ??
+                          (part?.lastHeatGrade
+                            ? { id: part.lastHeatGrade.id, name: part.lastHeatGrade.name }
+                            : null);
+                        const nominal = part?.alloyGrade ?? null;
+                        const differs =
+                          booked !== null && nominal !== null && booked.name !== nominal;
+                        return (
+                          <div className="mt-3 max-w-xs">
+                            <Select
+                              label="Scrap goes to alloy"
+                              value={line.gradeId}
+                              onChange={(value) =>
+                                updateLine(line.key, { gradeId: value })
+                              }
+                              options={[
+                                {
+                                  value: "",
+                                  label: part?.lastHeatGrade
+                                    ? `${part.lastHeatGrade.name} - last heat of this part`
+                                    : nominal
+                                      ? `${nominal} - from the part`
+                                      : "From the part",
+                                },
+                                ...grades.map((g) => ({
+                                  value: g.id,
+                                  label: g.name,
+                                })),
+                              ]}
+                            />
+                            {differs ? (
+                              <p className="mt-1.5 text-xs text-amber-700">
+                                The drawing calls for {nominal}, but this part
+                                was last poured from a {booked.name} heat. The
+                                scrap is {booked.name} metal, so that is where
+                                it goes - melting it as {nominal} would put the
+                                next heat out of spec.
+                              </p>
+                            ) : (
+                              <p className="mt-1.5 text-xs text-[var(--muted)]">
+                                {booked
+                                  ? `Scrap off these castings is booked as ${booked.name}.`
+                                  : "No heat has poured this part yet - the part's own alloy is used."}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Rejected does not have to mean melted: a weld can
                           save a casting, and melting it would put good metal

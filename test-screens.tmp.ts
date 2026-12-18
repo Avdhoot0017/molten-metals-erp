@@ -89,6 +89,59 @@ console.log("\nthe stage opener carries the grade");
   );
 }
 
+console.log("\nUpdate Batch offers only the figures it can correct");
+{
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+
+  /*
+   * Amend books whatever it is sent - it does not run the closing stage's
+   * guard - so a box here is one an admin can type a real weight into. For a
+   * decored heat that weight is already on the fettling sheet, and typing it
+   * again books the same metal twice.
+   */
+  const rejectedBox = (decored: boolean, storedKg: number) =>
+    !decored || storedKg > 0;
+
+  check(
+    "a decored heat with nothing stored gets no rejected box",
+    !rejectedBox(true, 0)
+  );
+  check(
+    "a decored heat that DOES carry a stored figure keeps its box",
+    rejectedBox(true, 4),
+    "a legacy figure would become uncorrectable"
+  );
+  check(
+    "a furnace-judged heat keeps its box either way",
+    rejectedBox(false, 0) && rejectedBox(false, 2)
+  );
+
+  check(
+    "the screen computes it from the STORED figure, not the form",
+    /storedRejectedPartScrap = editingRecord\?\.rejectedPartScrap \?\? 0/.test(src) &&
+      /isAmending && \(!rejectsInFettling \|\| storedRejectedPartScrap > 0\)/.test(src),
+    "a box driven off formData would vanish as soon as it was cleared"
+  );
+
+  // The runner is ALWAYS weighed at riser cutting now, so the same rule holds
+  check(
+    "the runner box is gated on a stored figure too",
+    /runnerAtAmend = isAmending && storedRunnerRaiserScrap > 0/.test(src) &&
+      /\{runnerAtAmend && \(/.test(src),
+    "an editable 0 invites the same double count"
+  );
+  check(
+    "...and the scrap row counts the boxes it actually draws",
+    /closingScrapBoxes =\s*\n?\s*2 \+ \(runnerAtAmend \? 1 : 0\)/.test(src),
+    "a hidden runner box would leave a gap in the grid"
+  );
+  check(
+    "no figure is filled in for a heat the shop weighs",
+    /rejectedWeightHere = \(showParts \|\| isAmending\) && !rejectsInFettling/.test(src),
+    "autofill would overwrite a stored legacy figure"
+  );
+}
+
 console.log("\nthe closing popup hides a rejected box it cannot fill");
 {
   const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");

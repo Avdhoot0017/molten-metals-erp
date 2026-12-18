@@ -60,6 +60,15 @@ export interface NormalisedItem {
    */
   runnerRaiserWeight: number | null;
   /**
+   * The alloy this line's scrap is booked to.
+   *
+   * Defaulted to the grade of the last heat that poured this part, because
+   * that is what the metal actually is - the part master only says what it is
+   * nominally cast in. The bench may override it; a pile that mixes heats has
+   * no single right answer and only the shop can say.
+   */
+  gradeId: string | null;
+  /**
    * The station in this part's route that this work belongs to.
    *
    * Null only for a part with no route, whose pieces are not tracked through
@@ -103,6 +112,8 @@ export async function normaliseItems(
       /** Each part's ordered route, for moving pieces along it. */
       routes: Map<string, RouteStepRef[]>;
       partCodes: Map<string, string>;
+      /** Name per grade id in use, so scrap movements can be named. */
+      gradeNames: Map<string, string>;
     }
   | { ok: false; error: string }
 > {
@@ -242,6 +253,8 @@ export async function normaliseItems(
       partsRejected: rejected,
       rejectedWeight,
       runnerRaiserWeight,
+      // Null here means "use the heat's grade", resolved once the parts are read
+      gradeId: typeof line.gradeId === "string" && line.gradeId ? line.gradeId : null,
       reworkQty: rework,
       // Filled in below, once the parts' routes have been read
       routeStepId: null,
@@ -308,6 +321,64 @@ export async function normaliseItems(
   });
   if (known.length !== wantedPartIds.length) {
     return { ok: false, error: "Part not found" };
+  }
+
+  /*
+   * Which alloy each line's scrap is booked to.
+   *
+   * The grade follows the metal, not the drawing. A part listed as LM6 that
+   * was poured out of an LM9 heat yields LM9 runner and LM9 rejects, and
+   * booking those to LM6 would put the next heat that re-melts them out of
+   * spec - which is the whole reason stock is held per grade-and-form.
+   *
+   * The default is the resulting grade of the most recent heat that poured
+   * the part. That is the best the records can say: pieces are tracked by
+   * part and station, not by heat, so a pile standing at decoring may hold
+   * castings from more than one. The bench can override it per line, and the
+   * form shows which grade it is about to use for exactly that reason.
+   */
+  const gradeIds = new Set(
+    items.map((i) => i.gradeId).filter((g): g is string => g !== null)
+  );
+  if (gradeIds.size > 0) {
+    const found = await prisma.alloyGrade.findMany({
+      where: { id: { in: [...gradeIds] } },
+      select: { id: true },
+    });
+    if (found.length !== gradeIds.size) {
+      return { ok: false, error: "That alloy grade does not exist" };
+    }
+  }
+
+  const needDefault = wantedPartIds.filter((id) =>
+    items.some((i) => i.partId === id && i.gradeId === null)
+  );
+  const lastHeatGrade = new Map<string, string>();
+  if (needDefault.length > 0) {
+    const poured = await prisma.productionItem.findMany({
+      where: {
+        partId: { in: needDefault },
+        productionRecord: { resultGradeId: { not: null } },
+      },
+      select: {
+        partId: true,
+        productionRecord: { select: { date: true, resultGradeId: true } },
+      },
+      orderBy: { productionRecord: { date: "desc" } },
+    });
+    for (const row of poured) {
+      // Newest first, so the first sighting of a part is its latest heat
+      if (!lastHeatGrade.has(row.partId) && row.productionRecord.resultGradeId) {
+        lastHeatGrade.set(row.partId, row.productionRecord.resultGradeId);
+      }
+    }
+  }
+  for (const item of items) {
+    if (item.gradeId === null) {
+      // Still null for a part no heat has ever poured; the part master then
+      // stands in, which is what fettlingScrapMovements falls back to
+      item.gradeId = lastHeatGrade.get(item.partId) ?? null;
+    }
   }
 
   /*
@@ -516,6 +587,7 @@ export async function normaliseItems(
           // The whole line's runner weight rides on its first row. Splitting
           // it across piles would invent a breakdown nobody weighed.
           runnerRaiserWeight: runnerLeft,
+          gradeId: item.gradeId,
           reworkQty: 0,
           routeStepId: null,
           reworkFromStepId: pile.routeStepId,
@@ -542,6 +614,7 @@ export async function normaliseItems(
     partsRejected: i.partsRejected,
     rejectedWeight: i.rejectedWeight,
     runnerRaiserWeight: i.runnerRaiserWeight,
+    gradeId: i.gradeId,
     reworkQty: i.reworkQty,
     routeStepId: i.routeStepId,
     reworkFromStepId: i.reworkFromStepId,
@@ -550,6 +623,13 @@ export async function normaliseItems(
   })),
   ];
 
+  const usedGrades = await prisma.alloyGrade.findMany({
+    where: {
+      id: { in: [...new Set(stored.map((i) => i.gradeId).filter(Boolean))] as string[] },
+    },
+    select: { id: true, name: true },
+  });
+
   return {
     ok: true,
     items: stored,
@@ -557,6 +637,7 @@ export async function normaliseItems(
     rejected: stored.reduce((sum, i) => sum + i.partsRejected, 0),
     routes,
     partCodes,
+    gradeNames: new Map(usedGrades.map((g) => [g.id, g.name])),
     parts: new Map(
       known.map((p) => [
         p.id,
@@ -629,6 +710,7 @@ async function movementsFor(activityId: string) {
       reworkQty: true,
       rejectedWeight: true,
       runnerRaiserWeight: true,
+      grade: { select: { name: true } },
       part: { select: { weightPerPiece: true, alloyGrade: true } },
     },
   });
@@ -987,6 +1069,7 @@ if (!canRecordFettlingActivity(session)) {
           reworkQty: i.reworkQty,
           rejectedWeight: i.rejectedWeight,
           runnerRaiserWeight: i.runnerRaiserWeight,
+          grade: i.gradeId ? { name: parsed.gradeNames.get(i.gradeId)! } : null,
           part: parsed.parts.get(i.partId)!,
         }))
       );
@@ -1242,6 +1325,7 @@ if (!canRecordFettlingActivity(session)) {
             reworkQty: i.reworkQty,
             rejectedWeight: i.rejectedWeight,
             runnerRaiserWeight: i.runnerRaiserWeight,
+            grade: i.gradeId ? { name: parsed.gradeNames.get(i.gradeId)! } : null,
             part: parsed.parts.get(i.partId)!,
           }))
         );

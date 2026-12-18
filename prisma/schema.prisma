@@ -362,13 +362,34 @@ model FettlingActivityItem {
    * riser cutting, in this shop, and goes on this shop's scale. Asking the
    * production manager for it when a heat was closed asked for a weight that
    * did not exist yet, so it was estimated or left at nothing.
-   * Per part line because the alloy comes from the part, and the scrap takes
-   * the part's grade: a day covering an LM6 part and an LM9 part produces two
-   * different stock lines, which a single figure for the day could not name.
+   * Per part line because the grade follows the castings, and a day covering
+   * two parts produces two stock lines, which a single figure for the day
+   * could not name. Which grade that is comes from gradeId below - NOT from
+   * the part master, which is only what the part is nominally cast in.
    * Null means no runner was weighed on this line - the honest answer for
    * every line recorded before this, and for a bench that cuts no risers.
    */
   runnerRaiserWeight Float?
+
+  /**
+   * The alloy this line's scrap is booked to, in grams of which stock line.
+   *
+   * Scrap carries the grade of the HEAT it came off, not the grade the part is
+   * nominally cast in - see the note at the top of lib/ingot.ts. The two are
+   * usually the same and were assumed to be, which was wrong: a part listed as
+   * LM6 poured out of an LM9 heat yields LM9 runner, and booking it to LM6 put
+   * the next heat that re-melted it out of spec.
+   *
+   * It is stored, not derived at read time, because an edit or a delete has to
+   * reverse the stock line the work was ORIGINALLY booked to. Re-deriving it
+   * later - after another heat in another grade has poured the same part -
+   * would reverse a line that was never credited.
+   *
+   * Null means "fall back to the part's alloyGrade": the honest answer for
+   * every line recorded before this column existed, and what keeps their
+   * already-booked stock exactly where it is.
+   */
+  gradeId String?
 
   /**
    * The station in the part's route this work belongs to.
@@ -423,6 +444,7 @@ model FettlingActivityItem {
 
   activity       FettlingActivity @relation(fields: [activityId], references: [id], onDelete: Cascade)
   part           Part             @relation(fields: [partId], references: [id])
+  grade          AlloyGrade?      @relation(fields: [gradeId], references: [id])
   routeStep      PartRouteStep?   @relation("ItemRouteStep", fields: [routeStepId], references: [id])
   reworkFromStep PartRouteStep?   @relation("ItemReworkFrom", fields: [reworkFromStepId], references: [id])
   rejectFromStep PartRouteStep?   @relation("ItemRejectQueue", fields: [rejectFromStepId], references: [id])
@@ -444,6 +466,7 @@ model FettlingActivityItem {
   @@index([activityId])
   @@index([partId])
   @@index([rejectFromStepId])
+  @@index([gradeId])
   @@map("fettling_activity_items")
 }
 
@@ -629,6 +652,7 @@ model AlloyGrade {
   inventoryLogs InventoryLog[]
   charges       ProductionCharge[]
   heats         ProductionRecord[] @relation("HeatResult")
+  fettlingItems FettlingActivityItem[]
 
   @@index([isActive, sortOrder])
   @@map("alloy_grades")

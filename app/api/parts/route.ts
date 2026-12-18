@@ -58,6 +58,51 @@ const { searchParams } = new URL(request.url);
         orderBy: { createdAt: "desc" },
         include: routeInclude,
       });
+
+      /*
+       * The grade of the last heat that poured each part, for callers that
+       * book scrap against it.
+       *
+       * Scrap carries the grade of the metal, not of the drawing: the fettling
+       * sheet needs to know that a part listed as LM6 was last poured out of
+       * an LM9 heat, or it books LM9 runner to the LM6 line and puts the next
+       * heat out of spec.
+       *
+       * Opt-in, and one DISTINCT ON rather than a sub-select per row: the
+       * catalogue page reads this list too and has no use for it.
+       */
+      if (searchParams.get("withLastHeat") === "1" && parts.length > 0) {
+        const latest = await prisma.$queryRaw<
+          Array<{ partId: string; gradeId: string; gradeName: string; date: Date }>
+        >`
+          SELECT DISTINCT ON (pi."partId")
+                 pi."partId"   AS "partId",
+                 g."id"        AS "gradeId",
+                 g."name"      AS "gradeName",
+                 pr."date"     AS "date"
+            FROM "production_items" pi
+            JOIN "production_records" pr ON pr."id" = pi."productionRecordId"
+            JOIN "alloy_grades" g        ON g."id" = pr."resultGradeId"
+           WHERE pi."partId" IN (${Prisma.join(parts.map((p) => p.id))})
+           ORDER BY pi."partId", pr."date" DESC, pr."createdAt" DESC
+        `;
+        const byPart = new Map(latest.map((r) => [r.partId, r]));
+        return NextResponse.json({
+          success: true,
+          data: parts.map((part) => {
+            const heat = byPart.get(part.id);
+            return {
+              ...part,
+              // Null for a part no heat has poured yet - the form then has
+              // nothing better to offer than the part master
+              lastHeatGrade: heat
+                ? { id: heat.gradeId, name: heat.gradeName, date: heat.date }
+                : null,
+            };
+          }),
+        });
+      }
+
       return NextResponse.json({ success: true, data: parts });
     }
 
