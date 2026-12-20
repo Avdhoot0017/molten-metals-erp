@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import {
+  SCRAP_POOL_TYPE,
   ingotSplit,
   materialType,
   scrapSplit,
@@ -189,7 +190,17 @@ export async function GET() {
     const runnerRaiserStock = scrapStockFor("RUNNER_RAISER");
     const spillageStock = scrapStockFor("SPILLAGE");
     const rejectedPartStock = scrapStockFor("REJECTED_PART");
-    const totalScrap = runnerRaiserStock + spillageStock + rejectedPartStock;
+    /*
+     * The pooled line, when the temporary pooling mode has been used.
+     *
+     * It belongs in the headline total and in none of the three figures above
+     * it, because a pooled kilo has no stream recorded - that is the whole
+     * point of the mode. Left out, the dashboard would report a plant with
+     * hundreds of kilos in SCRAP0 as holding no scrap at all.
+     */
+    const pooledStock = inventoryMap[SCRAP_POOL_TYPE] ?? 0;
+    const totalScrap =
+      runnerRaiserStock + spillageStock + rejectedPartStock + pooledStock;
     const scrapByGrade = scrapSplit(inventoryMap, grades);
 
     // Parts count
@@ -506,6 +517,9 @@ export async function GET() {
         runnerRaiser: runnerRaiserStock,
         spillage: spillageStock,
         rejectedPart: rejectedPartStock,
+        // Scrap with no stream recorded, from the temporary pooling mode. Zero
+        // unless it has been used, so the card draws only when there is some.
+        pooled: pooledStock,
         // All recyclable scrap types combined
         totalScrap,
         // The same scrap, cut by alloy instead of by form

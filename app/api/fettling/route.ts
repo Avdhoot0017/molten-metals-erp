@@ -10,6 +10,7 @@ import {
   fettlingScrapMovements,
   scrapDelta,
 } from "@/lib/fettling";
+import { scrapDestinationGradeId } from "@/lib/scrap-pool";
 import { formatWeight } from "@/lib/units";
 import { materialLabel } from "@/lib/ingot";
 import {
@@ -108,7 +109,19 @@ export async function normaliseItems(
       completed: number;
       rejected: number;
       /** Weight and alloy per part, for booking the rejected scrap. */
-      parts: Map<string, { weightPerPiece: number; alloyGrade: string }>;
+      parts: Map<
+        string,
+        {
+          weightPerPiece: number;
+          pouringWeight: number | null;
+          alloyGrade: string;
+        }
+      >;
+      /** Per part, where the gating comes off - read by gatingOnAt. */
+      routeCuts: Map<
+        string,
+        Array<{ id: string; sequence: number; activityType: { cutsRunnerRaiser: boolean } }>
+      >;
       /** Each part's ordered route, for moving pieces along it. */
       routes: Map<string, RouteStepRef[]>;
       partCodes: Map<string, string>;
@@ -312,10 +325,19 @@ export async function normaliseItems(
       id: true,
       partCode: true,
       weightPerPiece: true,
+      // The mould's weight, so a reject with no weighed figure falls back to
+      // what the casting is worth at its own station - gating and all, while
+      // riser cutting is still ahead of it
+      pouringWeight: true,
       alloyGrade: true,
       routeSteps: {
         orderBy: { sequence: "asc" },
-        select: { id: true, sequence: true, activityTypeId: true },
+        select: {
+          id: true,
+          sequence: true,
+          activityTypeId: true,
+          activityType: { select: { cutsRunnerRaiser: true } },
+        },
       },
     },
   });
@@ -350,9 +372,24 @@ export async function normaliseItems(
     }
   }
 
-  const needDefault = wantedPartIds.filter((id) =>
-    items.some((i) => i.partId === id && i.gradeId === null)
-  );
+  /*
+   * While scrap pooling is on, a line that names no alloy goes to SCRAP0
+   * rather than to the part's last heat.
+   *
+   * Only the lines that name none. A line that arrives carrying a grade is
+   * honoured as sent, which is what keeps an EDIT of an older entry on the
+   * alloy line its metal is actually sitting on: the bench's form loads the
+   * stored grade and sends it back. Without that, correcting a count on a
+   * six-week-old LM9 entry would drag its kilos out of LM9 and into the pool,
+   * and refuse outright if the pool had already been melted.
+   */
+  const poolGradeId = await scrapDestinationGradeId();
+
+  const needDefault = poolGradeId
+    ? []
+    : wantedPartIds.filter((id) =>
+        items.some((i) => i.partId === id && i.gradeId === null)
+      );
   const lastHeatGrade = new Map<string, string>();
   if (needDefault.length > 0) {
     const poured = await prisma.productionItem.findMany({
@@ -375,9 +412,11 @@ export async function normaliseItems(
   }
   for (const item of items) {
     if (item.gradeId === null) {
-      // Still null for a part no heat has ever poured; the part master then
-      // stands in, which is what fettlingScrapMovements falls back to
-      item.gradeId = lastHeatGrade.get(item.partId) ?? null;
+      // Pooling on: everything new goes to the one line. Otherwise the part's
+      // latest heat, and null for a part no heat has ever poured - the part
+      // master then stands in, which is what fettlingScrapMovements falls
+      // back to.
+      item.gradeId = poolGradeId ?? lastHeatGrade.get(item.partId) ?? null;
     }
   }
 
@@ -638,10 +677,15 @@ export async function normaliseItems(
     routes,
     partCodes,
     gradeNames: new Map(usedGrades.map((g) => [g.id, g.name])),
+    routeCuts: new Map(known.map((p) => [p.id, p.routeSteps])),
     parts: new Map(
       known.map((p) => [
         p.id,
-        { weightPerPiece: p.weightPerPiece, alloyGrade: p.alloyGrade },
+        {
+          weightPerPiece: p.weightPerPiece,
+          pouringWeight: p.pouringWeight,
+          alloyGrade: p.alloyGrade,
+        },
       ])
     ),
   };
@@ -701,6 +745,32 @@ async function pieceMovementsFor(activityId: string): Promise<{
   return { moves: fettlingMoves(items, routes), routes };
 }
 
+/**
+ * Whether a casting worked at `routeStepId` still has its gating on.
+ *
+ * True while riser cutting is still ahead of it: the runner is poured with the
+ * casting and only comes off there, so a piece rejected before it goes to the
+ * melt as a whole mould-full. Past riser cutting the gating has already been
+ * weighed onto its own stock line, and counting it again inside the melt
+ * weight would book the same metal twice.
+ *
+ * A line with no step recorded is treated as having its gating off, which is
+ * the weight the app has always used - an unknown station is not a reason to
+ * start booking more metal than before.
+ */
+function gatingOnAt(
+  routeStepId: string | null,
+  steps: Array<{ id: string; sequence: number; activityType: { cutsRunnerRaiser: boolean } }>
+): boolean {
+  const cutAt = steps.find((r) => r.activityType.cutsRunnerRaiser);
+  // Nothing on this route takes the gating off at all
+  if (!cutAt) return true;
+  if (!routeStepId) return false;
+  const here = steps.find((r) => r.id === routeStepId);
+  if (!here) return false;
+  return cutAt.sequence > here.sequence;
+}
+
 /** The rejected-scrap movements an entry, as stored, is responsible for. */
 async function movementsFor(activityId: string) {
   const items = await prisma.fettlingActivityItem.findMany({
@@ -710,11 +780,33 @@ async function movementsFor(activityId: string) {
       reworkQty: true,
       rejectedWeight: true,
       runnerRaiserWeight: true,
+      routeStepId: true,
       grade: { select: { name: true } },
-      part: { select: { weightPerPiece: true, alloyGrade: true } },
+      part: {
+        select: {
+          weightPerPiece: true,
+          pouringWeight: true,
+          alloyGrade: true,
+          // Where the gating comes off, so a line with no weighed figure
+          // falls back to what the casting actually weighs at its station
+          routeSteps: {
+            orderBy: { sequence: "asc" },
+            select: {
+              id: true,
+              sequence: true,
+              activityType: { select: { cutsRunnerRaiser: true } },
+            },
+          },
+        },
+      },
     },
   });
-  return fettlingScrapMovements(items);
+  return fettlingScrapMovements(
+    items.map((i) => ({
+      ...i,
+      gatingStillOn: gatingOnAt(i.routeStepId, i.part.routeSteps),
+    }))
+  );
 }
 
 /**
@@ -1069,6 +1161,10 @@ if (!canRecordFettlingActivity(session)) {
           reworkQty: i.reworkQty,
           rejectedWeight: i.rejectedWeight,
           runnerRaiserWeight: i.runnerRaiserWeight,
+          gatingStillOn: gatingOnAt(
+            i.routeStepId,
+            parsed.routeCuts.get(i.partId) ?? []
+          ),
           grade: i.gradeId ? { name: parsed.gradeNames.get(i.gradeId)! } : null,
           part: parsed.parts.get(i.partId)!,
         }))
@@ -1325,6 +1421,10 @@ if (!canRecordFettlingActivity(session)) {
             reworkQty: i.reworkQty,
             rejectedWeight: i.rejectedWeight,
             runnerRaiserWeight: i.runnerRaiserWeight,
+            gatingStillOn: gatingOnAt(
+              i.routeStepId,
+              parsed.routeCuts.get(i.partId) ?? []
+            ),
             grade: i.gradeId ? { name: parsed.gradeNames.get(i.gradeId)! } : null,
             part: parsed.parts.get(i.partId)!,
           }))

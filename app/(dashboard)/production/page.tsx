@@ -63,7 +63,8 @@ import {
   type AlloyElement,
 } from "@/lib/composition";
 import {
-  MATERIAL_FORMS,
+  formsForGrade,
+  isScrapPoolGrade,
   formSpec,
   gradeDotStyle,
   gradeName,
@@ -516,6 +517,7 @@ export default function ProductionPage() {
     active: alloyGrades,
     grades: allAlloyGrades,
     failed: gradesFailed,
+    scrapPool,
   } = useGrades();
   const [partToAdd, setPartToAdd] = React.useState("");
 
@@ -1256,6 +1258,27 @@ export default function ProductionPage() {
   }, 0);
   /** The castings stage asks for it when nothing in the heat is decored. */
   const rejectedAtCastings = showParts && !rejectsInFettling && !isAmending;
+  /**
+   * Castings were turned down here, but nobody said what they weigh.
+   *
+   * A rejected casting is metal. Counting two as bad and leaving the weight at
+   * nothing books the castings as scrapped and the metal as never having
+   * existed - the heat then balances only because the loss is hidden, and the
+   * rejected-part line never gets the kilos it is owed.
+   *
+   * Only where this screen is the one that collects the figure. A decored
+   * heat's rejects are weighed in the fettling shop as the sand comes out, so
+   * a zero on the batch is correct there and must not be blocked - which is
+   * also why every heat already on the books is unaffected: all of them are
+   * decored.
+   *
+   * Blank and a typed 0 are treated the same. Both say "no metal", and
+   * neither is true of a casting that exists.
+   */
+  const rejectedWeightMissing =
+    rejectedWeightHere &&
+    rejectedCount > 0 &&
+    parseWeightInput(formData.rejectedPartScrap) <= 0;
   /*
    * The closing stage never asks for it any more.
    *
@@ -1342,9 +1365,36 @@ export default function ProductionPage() {
     : editingRecord
       ? chargeOf(editingRecord)
       : totalCharge;
-  const suggestedRemaining = suggestedHeel(
-    completionCharge,
-    expectedFromParts.poured
+  /*
+   * Metal that left the furnace without going into a mould.
+   *
+   * Spillage was swept off the floor and pigs were ladled out: both are stock
+   * on the floor now, and neither is still in the bhatti. The server is
+   * explicit about it - "pigging comes OUT of the furnace" - and refuses to
+   * leave it standing as the leftover as well, because 100 kg left with 50 kg
+   * pigged became 50 kg of stock AND a full 100 kg carried into the next heat.
+   *
+   * The form was proposing exactly that. Both figures are on screen while
+   * amending, so they are read from the form and the suggestion follows them
+   * as they are typed.
+   */
+  const leftFurnaceAsScrap =
+    parseWeightInput(formData.spillageScrap) +
+    parseWeightInput(formData.piggingScrap);
+  /*
+   * What should still be in the bhatti: everything charged, less everything
+   * poured, less what was ladled or spilt out of it.
+   *
+   * At the castings stage the spillage and the pigging have not been asked
+   * for yet, so both are zero and this is the plain charge-less-poured sum it
+   * has always been. It is on an amendment, where all four figures are on
+   * screen at once, that the difference showed - and the stored leftover is
+   * itself net of its pigging, so comparing the two without this was
+   * comparing a net figure against a gross one and always finding a gap.
+   */
+  const suggestedRemaining = Math.max(
+    0,
+    suggestedHeel(completionCharge, expectedFromParts.poured) - leftFurnaceAsScrap
   );
 
   /**
@@ -3134,18 +3184,37 @@ export default function ProductionPage() {
                     label: g.name,
                   }))}
                   value={chargeDraft.gradeId}
+                  /*
+                   * The form follows the alloy when the alloy only has one.
+                   *
+                   * SCRAP0 is a single pooled line, so there is no choice of
+                   * form to make and leaving the previous one selected would
+                   * name a stock line that does not exist. Coming back off
+                   * SCRAP0 lands on ingot, which is what a charge usually is.
+                   */
                   onChange={(value) => {
-                    setChargeDraft({ ...chargeDraft, gradeId: value });
+                    const grade = alloyGrades.find((g) => g.id === value);
+                    const forms = grade ? formsForGrade(grade.name) : [];
+                    const form =
+                      forms.length === 1
+                        ? forms[0].form
+                        : forms.some((f) => f.form === chargeDraft.form)
+                        ? chargeDraft.form
+                        : "INGOT";
+                    setChargeDraft({ ...chargeDraft, gradeId: value, form });
                     setChargeDraftError("");
                   }}
                   className="h-12"
                 />
                 <Select
                   label="Form"
-                  options={MATERIAL_FORMS.map((f) => ({
+                  // Only the forms the chosen alloy is actually held in -
+                  // one, and that one fixed, for the pooled SCRAP0 line
+                  options={formsForGrade(draftGrade?.name ?? "").map((f) => ({
                     value: f.form,
                     label: f.label,
                   }))}
+                  disabled={formsForGrade(draftGrade?.name ?? "").length === 1}
                   value={chargeDraft.form}
                   onChange={(value) =>
                     setChargeDraft({
@@ -3292,17 +3361,35 @@ export default function ProductionPage() {
                 Resulting alloy
               </h4>
               <p className="mb-3 text-sm text-[var(--muted-foreground)]">
-                What this mixture comes out as. The scrap from this batch, and
-                any metal left in the furnace, are booked to it.
+                {scrapPool.enabled ? (
+                  <>
+                    What this mixture comes out as. The metal left in the
+                    furnace is booked to it; this batch&apos;s scrap is not,
+                    because all scrap is currently being pooled into{" "}
+                    {scrapPool.grade}.
+                  </>
+                ) : (
+                  <>
+                    What this mixture comes out as. The scrap from this batch,
+                    and any metal left in the furnace, are booked to it.
+                  </>
+                )}
               </p>
               <div className="grid items-start gap-3 md:grid-cols-2">
                 <Select
                   label="Comes out as"
                   placeholder="Choose the alloy"
-                  options={alloyGrades.map((g) => ({
-                    value: g.id,
-                    label: g.name,
-                  }))}
+                  /*
+                   * SCRAP0 is charged IN, never declared as what comes out.
+                   * It is a holding line for mixed scrap, not an alloy a
+                   * melter is making the heat to, and the server refuses it.
+                   */
+                  options={alloyGrades
+                    .filter((g) => !isScrapPoolGrade(g.name))
+                    .map((g) => ({
+                      value: g.id,
+                      label: g.name,
+                    }))}
                   value={formData.resultGradeId}
                   onChange={(value) =>
                     setFormData({ ...formData, resultGradeId: value })
@@ -3883,6 +3970,14 @@ export default function ProductionPage() {
                     min="0"
                     step="any"
                     placeholder="Weight in kg"
+                    // Said on the field as well as in the footer: a disabled
+                    // button with the reason at the other end of the dialog is
+                    // a puzzle
+                    error={
+                      rejectedWeightMissing
+                        ? "Weigh the rejected castings"
+                        : undefined
+                    }
                     value={formData.rejectedPartScrap}
                     onChange={(e) => {
                       setManualScrap((m) => new Set(m).add("rejectedPartScrap"));
@@ -3957,6 +4052,11 @@ export default function ProductionPage() {
                   min="0"
                   step="any"
                   placeholder="Weight in kg"
+                  error={
+                    rejectedWeightMissing
+                      ? "Weigh the rejected castings"
+                      : undefined
+                  }
                   value={formData.rejectedPartScrap}
                   onChange={(e) => {
                     setManualScrap((m) => new Set(m).add("rejectedPartScrap"));
@@ -4030,7 +4130,9 @@ export default function ProductionPage() {
                     </span>
                     {suggestedRemaining <= 0
                       ? " - all the metal was used for the parts"
-                      : ` - what is left after making the parts`}
+                      : leftFurnaceAsScrap > 0
+                        ? ` - what is left after the parts, the spillage and the pigging`
+                        : ` - what is left after making the parts`}
                     {/* A figure that was saved and no longer matches the sum -
                         the admin gets to decide which is right */}
                     {isAmending &&
@@ -4155,6 +4257,14 @@ export default function ProductionPage() {
                   ? `${enteredElementCount} element${enteredElementCount > 1 ? "s" : ""} recorded`
                   : "Both parts are optional - save what you measured"}
               </span>
+            ) : rejectedWeightMissing ? (
+              <span className="flex items-center gap-2 text-[var(--error)]">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span className="truncate">
+                  {rejectedCount} rejected casting
+                  {rejectedCount === 1 ? "" : "s"} - weigh what goes to the melt
+                </span>
+              </span>
             ) : showParts && capacity.over ? (
               <span className="flex items-center gap-2 text-amber-700">
                 <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -4194,7 +4304,10 @@ export default function ProductionPage() {
                   : handleCompleteBatch
               }
               isLoading={isLoading}
-              disabled={batchModal === "create" && furnaceIsFull}
+              disabled={
+                (batchModal === "create" && furnaceIsFull) ||
+                rejectedWeightMissing
+              }
             >
               {batchModal === "create" ? (
                 <Plus className="h-4 w-4 mr-2" />
@@ -4589,10 +4702,13 @@ export default function ProductionPage() {
                       className="h-10"
                       value={detailDraft.resultGradeId}
                       onChange={(value) => editDetail({ resultGradeId: value })}
-                      options={allAlloyGrades.map((g) => ({
-                        value: g.id,
-                        label: g.name,
-                      }))}
+                      // The pooled line is charged in, never come out as
+                      options={allAlloyGrades
+                        .filter((g) => !isScrapPoolGrade(g.name))
+                        .map((g) => ({
+                          value: g.id,
+                          label: g.name,
+                        }))}
                       helperText="Where the scrap and the leftover are booked"
                     />
                   </div>
@@ -4667,7 +4783,21 @@ export default function ProductionPage() {
                             <Select
                               className="h-9"
                               value={line.gradeId}
-                              onChange={(value) => setLine({ gradeId: value })}
+                              /*
+                               * Carries the form over only when the new alloy
+                               * is held in it. SCRAP0 is one pooled line, so
+                               * it takes that line and nothing else.
+                               */
+                              onChange={(value) => {
+                                const g = allAlloyGrades.find((a) => a.id === value);
+                                const forms = g ? formsForGrade(g.name) : [];
+                                setLine({
+                                  gradeId: value,
+                                  form: forms.some((f) => f.form === line.form)
+                                    ? line.form
+                                    : (forms[0]?.form ?? "INGOT"),
+                                });
+                              }}
                               options={allAlloyGrades.map((g) => ({
                                 value: g.id,
                                 label: g.name,
@@ -4677,7 +4807,10 @@ export default function ProductionPage() {
                               className="h-9 min-w-0"
                               value={line.form}
                               onChange={(value) => setLine({ form: value })}
-                              options={MATERIAL_FORMS.map((f) => ({
+                              options={formsForGrade(
+                                allAlloyGrades.find((g) => g.id === line.gradeId)
+                                  ?.name ?? ""
+                              ).map((f) => ({
                                 value: f.form,
                                 label: f.label,
                               }))}

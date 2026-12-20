@@ -4,7 +4,7 @@ import * as React from "react";
 import { Package, Recycle, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
-  MATERIAL_FORMS,
+  formsForGrade,
   gradeDotStyle,
   materialType,
   parseMaterialType,
@@ -72,7 +72,20 @@ export function MaterialTypeSelect({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => onChange(materialType(selectedForm, g.name))}
+                /*
+                 * Keeps the form you were on when the new grade is held in
+                 * it, and falls back to that grade's first form when it is
+                 * not. SCRAP0 holds one pooled line and nothing else, so
+                 * carrying "ingot" across to it would name a stock line that
+                 * does not exist and never will.
+                 */
+                onClick={() => {
+                  const forms = formsForGrade(g.name);
+                  const form = forms.some((f) => f.form === selectedForm)
+                    ? selectedForm
+                    : forms[0].form;
+                  onChange(materialType(form, g.name));
+                }}
                 className={cn(
                   "cursor-pointer rounded-md px-4 py-2 text-sm font-medium transition-colors",
                   active
@@ -102,7 +115,7 @@ export function MaterialTypeSelect({
           Material Form
         </span>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {MATERIAL_FORMS.map((f) => {
+          {formsForGrade(selectedGrade).map((f) => {
             const type = materialType(f.form, selectedGrade);
             const active = value === type;
             const Icon = f.isScrap ? Recycle : Package;

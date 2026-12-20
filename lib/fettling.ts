@@ -1,5 +1,6 @@
 import type { SessionUser, AluminumType } from "@/types";
-import { materialType } from "@/lib/ingot";
+import { scrapLineFor } from "@/lib/ingot";
+import { meltWeightOf } from "@/lib/parts";
 import { canWrite } from "@/lib/permissions";
 
 /**
@@ -65,15 +66,23 @@ export const SHEET_LOCKED_MESSAGE =
  * What a line's rejected castings weigh, in grams.
  *
  * A weighed figure wins when there is one: the bench scale knows things the
- * count does not, like a casting rejected as a part-filled pour. With no
- * weight given it falls back to count x the part's weight, which is what this
- * always did and is right for a whole casting.
+ * count does not, like a casting rejected as a part-filled pour.
+ *
+ * With no weight given it falls back to the count times what one casting is
+ * worth on its way to the furnace - which is NOT always the finished part's
+ * weight. A casting keeps its gating until riser cutting, so one turned down
+ * at decoring is a whole mould-full; booking it as the finished casting left
+ * the runner out of the scrap entirely. `gatingStillOn` is the caller's
+ * reading of the route and defaults to false, so a caller that cannot say
+ * keeps the weight this always returned. See meltWeightOf in lib/parts.ts.
  */
 export function rejectedScrapWeight(item: {
   partsRejected: number;
   reworkQty?: number;
   rejectedWeight?: number | null;
-  part: { weightPerPiece: number };
+  /** True while riser cutting is still ahead of the station being recorded. */
+  gatingStillOn?: boolean;
+  part: { weightPerPiece: number; pouringWeight?: number | null };
 }): number {
   // A deliberate 0 is meaningful - the rejects were scrapped elsewhere - so
   // only null and undefined fall through to the calculation
@@ -83,7 +92,16 @@ export function rejectedScrapWeight(item: {
   // Only the pieces that actually go into the furnace are scrap metal. One
   // sent to the welding bench is still a casting, and booking it as scrap
   // would put metal in stock that never went back in the melt.
-  return meltedFrom(item) * item.part.weightPerPiece;
+  return (
+    meltedFrom(item) *
+    meltWeightOf(
+      {
+        weightPerPiece: item.part.weightPerPiece,
+        pouringWeight: item.part.pouringWeight ?? null,
+      },
+      item.gatingStillOn ?? false
+    )
+  );
 }
 
 /** How many of a line's rejects go to the melt rather than the repair bench. */
@@ -132,6 +150,8 @@ export function fettlingScrapMovements(
     partsRejected: number;
     reworkQty?: number;
     rejectedWeight?: number | null;
+    /** True while riser cutting is still ahead of the station recorded. */
+    gatingStillOn?: boolean;
     /** The runner & riser cut off this line's castings, weighed. */
     runnerRaiserWeight?: number | null;
     /**
@@ -140,13 +160,23 @@ export function fettlingScrapMovements(
      * is what those lines actually went to, so their stock stays put.
      */
     grade?: { name: string } | null;
-    part: { weightPerPiece: number; alloyGrade: string };
+    part: {
+      weightPerPiece: number;
+      pouringWeight?: number | null;
+      alloyGrade: string;
+    };
   }>
 ): Map<AluminumType, number> {
   const moves = new Map<AluminumType, number>();
   const add = (form: "REJECTED_PART" | "RUNNER_RAISER", grade: string, weight: number) => {
     if (weight <= 0) return;
-    const type = materialType(form, grade);
+    /*
+     * One line per form and grade normally; the single pooled line when the
+     * grade is SCRAP0. Read from the grade the LINE was booked under, which
+     * is stored, so an edit or a delete reverses whatever it originally hit -
+     * the pooling switch is never consulted here.
+     */
+    const type = scrapLineFor(form, grade);
     moves.set(type, (moves.get(type) ?? 0) + weight);
   };
 

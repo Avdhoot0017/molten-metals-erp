@@ -35,6 +35,40 @@ export function expectedScrapOf(part: CastingWeights): number | null {
 }
 
 /**
+ * What one rejected casting weighs when it goes into the furnace.
+ *
+ * Not simply the finished part's weight, which is what it was. A casting
+ * carries its gating until riser cutting takes it off, so a piece turned down
+ * at decoring goes to the melt as the whole mould-full - runner and all - and
+ * weighing it as the finished casting understated the scrap by the entire
+ * gating system. On a part poured at 2.30 kg and finished at 1.60, that is
+ * 0.70 kg a casting unaccounted for.
+ *
+ * Once the runner HAS been cut off, the gating has already been weighed and
+ * booked as runner & riser stock on its own line. Counting it again inside
+ * the melt weight would book the same metal twice, so from that station on a
+ * rejected casting is worth just the casting.
+ *
+ * `gatingStillOn` is the caller's reading of the route: true when riser
+ * cutting comes AFTER the station being recorded, so the runner has not been
+ * taken off yet. It defaults to false - the finished weight, which is what
+ * this always did - so a caller that cannot read the route keeps the old
+ * answer rather than silently restating stock.
+ *
+ * Falls back to the finished weight when no pouring weight was ever recorded,
+ * because a part with one weight is all that part can tell anyone.
+ */
+export function meltWeightOf(
+  part: CastingWeights,
+  gatingStillOn = false
+): number {
+  if (!gatingStillOn) return part.weightPerPiece;
+  return part.pouringWeight && part.pouringWeight > part.weightPerPiece
+    ? part.pouringWeight
+    : part.weightPerPiece;
+}
+
+/**
  * A part whose route is known well enough to say who judges its rejects.
  *
  * Deliberately structural rather than a Prisma type: the production screen

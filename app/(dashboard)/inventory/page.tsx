@@ -21,7 +21,7 @@ import { Modal, ModalFooter } from "@/components/ui/modal";
 import { formatWeight, formatDateTime } from "@/lib/utils";
 import { useGrades } from "@/lib/use-grades";
 import {
-  MATERIAL_FORMS,
+  formsForGrade,
   materialTypesFor,
   gradeDotStyle,
   gradeTintStyle,
@@ -87,6 +87,9 @@ function typeMeta(type: AluminumType): {
     LM6: { color: "text-[var(--primary)]", bgColor: "bg-[var(--accent)]" },
     LM9: { color: "text-emerald-600", bgColor: "bg-emerald-100" },
     LM25: { color: "text-violet-600", bgColor: "bg-violet-100" },
+    // The pooled line is not an alloy, so it gets a neutral rather than
+    // borrowing LM6's colour and reading as one
+    SCRAP0: { color: "text-slate-600", bgColor: "bg-slate-100" },
   };
   return {
     label: materialLabel(type),
@@ -210,7 +213,10 @@ export default function InventoryPage() {
    * makes the columns comparable straight down the page.
    */
   const byGrade = grades.map((grade, gradeIndex) => {
-    const items = MATERIAL_FORMS.map((form) => {
+    // The forms this grade is actually held in: five for a real alloy, and
+    // for SCRAP0 the one pooled line - the point of it is that the streams
+    // are not kept apart, so four empty cards would be a lie
+    const items = formsForGrade(grade.name).map((form) => {
       const type = materialType(form.form, grade.name);
       const item = inventory.find((i) => i.type === type);
       return {

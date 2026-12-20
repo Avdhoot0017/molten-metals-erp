@@ -17,8 +17,10 @@
  * save a charge the original form would have refused.
  */
 import {
-  MATERIAL_FORMS,
+  ALL_MATERIAL_FORMS,
   SCRAP_FORMS,
+  SCRAP_POOL_FORM,
+  isScrapPoolGrade,
   materialType,
   type MaterialForm,
 } from "@/lib/ingot";
@@ -58,7 +60,8 @@ export interface ParsedCharge {
   };
 }
 
-const FORM_NAMES = new Set(MATERIAL_FORMS.map((f) => f.form));
+// The pooled form included: SCRAP0 is charged back like any other material
+const FORM_NAMES = new Set(ALL_MATERIAL_FORMS.map((f) => f.form));
 
 /** A refusal the caller turns into a 400 - never a server fault. */
 export class ChargeRefused extends Error {}
@@ -117,6 +120,21 @@ export async function parseChargeLines(
       if (!grade.isActive) {
         throw new ChargeRefused(
           `${grade.name} has been retired, so it cannot be charged into a new heat`
+        );
+      }
+      /*
+       * The pooled line and the pooled alloy only exist as a pair.
+       *
+       * SCRAP0 is one line, so "SCRAP0 spillage" is not a thing the foundry
+       * holds and charging it would silently take metal off a line that is
+       * always empty. The other way round is just as wrong: LM9 is held as
+       * ingot and four scrap streams, never as pooled scrap.
+       */
+      if (isScrapPoolGrade(grade.name) !== (form === SCRAP_POOL_FORM)) {
+        throw new ChargeRefused(
+          isScrapPoolGrade(grade.name)
+            ? `${grade.name} is held as one pooled line, so it cannot be charged as a particular form of scrap`
+            : `${grade.name} is not held as pooled scrap`
         );
       }
       put(grade, form, weight, Boolean(line.fromHeel));
@@ -197,10 +215,27 @@ export async function parseChargeLines(
    * fallback is the heaviest contributor, which is what the single-grade form
    * always meant.
    */
+  /*
+   * Falls back to the heaviest line, but never to the pool.
+   *
+   * A heat charged with 200 kg of SCRAP0 and 100 kg of LM9 ingot comes out as
+   * whatever the melter says it comes out as - it does not come out as scrap.
+   * Leaving SCRAP0 in the fallback would have declared a heat's result alloy
+   * to be a holding bucket, and then booked that heat's own scrap straight
+   * back into it.
+   */
   const resultGrade =
     declared ??
-    [...lines].sort((a, b) => b.weight - a.weight)[0]?.grade ??
+    [...lines]
+      .filter((l) => !isScrapPoolGrade(l.grade.name))
+      .sort((a, b) => b.weight - a.weight)[0]?.grade ??
     null;
+
+  if (resultGrade && isScrapPoolGrade(resultGrade.name)) {
+    throw new ChargeRefused(
+      `${resultGrade.name} is a holding line for mixed scrap, so a heat cannot come out as it - choose the alloy this melt is being made to`
+    );
+  }
 
   if (!resultGrade) {
     throw new ChargeRefused("Choose the alloy this heat comes out as");
@@ -224,6 +259,13 @@ export async function parseChargeLines(
   const runnerRaiserScrapUsed = scrapOf("RUNNER_RAISER");
   const spillageScrapUsed = scrapOf("SPILLAGE");
   const rejectedPartScrapUsed = scrapOf("REJECTED_PART");
+  /*
+   * Pooled scrap belongs in the scrap total but in none of the three named
+   * columns - the whole point of the pool is that nobody wrote down which
+   * stream it came from. Left out of the total, a heat charged entirely with
+   * SCRAP0 would report having re-melted nothing.
+   */
+  const pooledScrapUsed = scrapOf(SCRAP_POOL_FORM);
 
   return {
     lines,
@@ -241,7 +283,10 @@ export async function parseChargeLines(
       spillageScrapUsed,
       rejectedPartScrapUsed,
       totalScrapUsed:
-        runnerRaiserScrapUsed + spillageScrapUsed + rejectedPartScrapUsed,
+        runnerRaiserScrapUsed +
+        spillageScrapUsed +
+        rejectedPartScrapUsed +
+        pooledScrapUsed,
     },
   };
 }
@@ -260,7 +305,7 @@ export function stockDemand(lines: ChargeLine[]): Map<AluminumType, number> {
 /** "LM1 ingot 10 kg, LM3 spillage 5 kg" - for messages and summaries. */
 export function describeCharge(lines: ChargeLine[]): string {
   const formLabel = (form: MaterialForm) =>
-    MATERIAL_FORMS.find((f) => f.form === form)?.label ?? form;
+    ALL_MATERIAL_FORMS.find((f) => f.form === form)?.label ?? form;
   return lines
     .map(
       (l) =>

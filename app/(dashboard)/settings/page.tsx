@@ -203,6 +203,8 @@ export default function SettingsPage() {
     currency: "INR",
     weightUnit: "kg",
     dateFormat: "DD/MM/YYYY",
+    // Temporary mode, off unless an admin has turned it on
+    scrapPoolEnabled: false,
   });
 
   // Users management - backed by /api/users
@@ -358,6 +360,44 @@ export default function SettingsPage() {
       finishSave(result.success ? null : result.error || "Failed to save settings");
     } catch {
       finishSave("Failed to save settings");
+    }
+  };
+
+  /**
+   * The scrap-pool switch saves itself.
+   *
+   * Everything else on this tab is typed and then saved together, but a
+   * switch reads as already done the moment it moves. Leaving it to the Save
+   * button would mean an admin walks away believing scrap is pooling when it
+   * is not - so this one writes on the spot and says what it did.
+   */
+  const [scrapPoolBusy, setScrapPoolBusy] = React.useState(false);
+  const [scrapPoolNotice, setScrapPoolNotice] = React.useState<string | null>(null);
+
+  const handleToggleScrapPool = async (next: boolean) => {
+    setScrapPoolBusy(true);
+    setScrapPoolNotice(null);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scrapPoolEnabled: next }),
+      });
+      const result = await res.json();
+      if (result.success) {
+        setSystemSettings((prev) => ({ ...prev, ...result.data }));
+        setScrapPoolNotice(
+          next
+            ? "Scrap pooling is ON. New scrap goes to SCRAP0. Stock already on the shelf has not moved."
+            : "Scrap pooling is OFF. New scrap goes to the alloy of the heat it came off, as normal."
+        );
+      } else {
+        setScrapPoolNotice(result.error || "Could not change scrap pooling");
+      }
+    } catch {
+      setScrapPoolNotice("Could not change scrap pooling");
+    } finally {
+      setScrapPoolBusy(false);
     }
   };
 
@@ -868,6 +908,68 @@ export default function SettingsPage() {
               <option value="MM/DD/YYYY">MM/DD/YYYY</option>
               <option value="YYYY-MM-DD">YYYY-MM-DD</option>
             </select>
+          </div>
+        </div>
+      </div>
+
+      {/*
+        * Temporary mode, set apart from the settings above on purpose.
+        *
+        * It changes where metal is booked, which is a different kind of thing
+        * from a date format, so it carries its own switch, its own save and
+        * its own description of what it will and will not do.
+        */}
+      <div className="pt-6 border-t border-[var(--border)]">
+        <div className="rounded-lg border border-dashed border-[var(--border)] p-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="max-w-2xl">
+              <div className="flex items-center gap-2 mb-1">
+                <h3 className="text-lg font-semibold text-[var(--foreground)]">
+                  Pool all scrap into SCRAP0
+                </h3>
+                <Badge variant="warning">Temporary</Badge>
+              </div>
+              <p className="text-sm text-[var(--muted-foreground)]">
+                While this is on, every kilo of scrap goes to one material
+                called SCRAP0 - runner &amp; riser, spillage, pigging and
+                rejected castings, from every alloy, all in one line. You
+                charge it back into a heat like any other material, alongside
+                your LM6 and LM9.
+              </p>
+              <p className="text-sm text-[var(--muted-foreground)] mt-2">
+                Turning it off returns to normal: scrap carries the alloy of
+                the heat it came off, each stream on its own line. Either way,
+                scrap already in stock stays exactly where it is, and every
+                batch keeps giving its metal back to the line it really used.
+              </p>
+            </div>
+            <div className="shrink-0">
+              <Button
+                variant={systemSettings.scrapPoolEnabled ? "secondary" : "default"}
+                isLoading={scrapPoolBusy}
+                onClick={() =>
+                  handleToggleScrapPool(!systemSettings.scrapPoolEnabled)
+                }
+              >
+                {systemSettings.scrapPoolEnabled ? "Turn OFF" : "Turn ON"}
+              </Button>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <span className="text-sm font-medium text-[var(--foreground)]">
+              Currently{" "}
+              {systemSettings.scrapPoolEnabled ? (
+                <span className="text-[var(--warning)]">ON</span>
+              ) : (
+                <span className="text-[var(--muted-foreground)]">OFF</span>
+              )}
+            </span>
+            {scrapPoolNotice && (
+              <span className="text-sm text-[var(--muted-foreground)]">
+                {scrapPoolNotice}
+              </span>
+            )}
           </div>
         </div>
       </div>

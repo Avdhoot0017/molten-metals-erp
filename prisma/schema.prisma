@@ -219,8 +219,8 @@ model ActivityType {
    */
   cutsRunnerRaiser Boolean @default(false)
 
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   employees  Employee[]
   activities FettlingActivity[]
@@ -324,6 +324,7 @@ model FettlingActivity {
   // One record per employee per day - the day's work, broken down by part
   /**
    * /**
+   * /**
    * One entry per employee, per day, per activity.
    * It used to be one per employee per day, which made a man who cut risers
    * in the morning and fettled in the afternoon unrecordable - the second job
@@ -373,18 +374,15 @@ model FettlingActivityItem {
 
   /**
    * The alloy this line's scrap is booked to, in grams of which stock line.
-   *
    * Scrap carries the grade of the HEAT it came off, not the grade the part is
    * nominally cast in - see the note at the top of lib/ingot.ts. The two are
    * usually the same and were assumed to be, which was wrong: a part listed as
    * LM6 poured out of an LM9 heat yields LM9 runner, and booking it to LM6 put
    * the next heat that re-melted it out of spec.
-   *
    * It is stored, not derived at read time, because an edit or a delete has to
    * reverse the stock line the work was ORIGINALLY booked to. Re-deriving it
    * later - after another heat in another grade has poured the same part -
    * would reverse a line that was never credited.
-   *
    * Null means "fall back to the part's alloyGrade": the honest answer for
    * every line recorded before this column existed, and what keeps their
    * already-booked stock exactly where it is.
@@ -651,7 +649,8 @@ model AlloyGrade {
   inventory     Inventory[]
   inventoryLogs InventoryLog[]
   charges       ProductionCharge[]
-  heats         ProductionRecord[] @relation("HeatResult")
+  heats         ProductionRecord[]     @relation("HeatResult")
+  scrapHeats    ProductionRecord[]     @relation("HeatScrap")
   fettlingItems FettlingActivityItem[]
 
   @@index([isActive, sortOrder])
@@ -737,6 +736,7 @@ model PurchaseOrder {
   quantity      Float // Weight in grams
   // The ingot grade ordered. Delivery adds the quantity to this grade's stock.
   /**
+   * /**
    * /**
    * Which stock line this ingot is bought into, as "INGOT_<grade>".
    * Text rather than an enum for the same reason as inventory: the grades are
@@ -1048,6 +1048,7 @@ model ProductionRecord {
   // Scrap generated (in grams)
   /**
    * /**
+   * /**
    * DEPRECATED as an entry field - still the stored total and still the
    * figure that booked this batch's runner & riser stock.
    * The runner comes off the casting at riser cutting, in the fettling shop,
@@ -1073,6 +1074,22 @@ model ProductionRecord {
    */
   piggingScrap      Float @default(0)
   rejectedPartScrap Float @default(0)
+
+  /**
+   * The alloy this batch's scrap was actually BOOKED to, when that is not the
+   * alloy the heat came out as.
+   * Null on every batch so far, and on every batch recorded while scrap
+   * pooling is off, and null means exactly what the app has always done: the
+   * four scrap figures went to this heat's own grade, one line per form.
+   * Set to SCRAP0 when the batch booked its scrap while the temporary pooling
+   * mode was on. It is written once, the first time the batch books any
+   * scrap, and never changed - because deleting or amending a batch gives its
+   * scrap back by reading THIS, not by reading the setting. Without it,
+   * pooling a batch's scrap and then turning the mode off would hand the
+   * kilos back to an alloy line that never held them and leave SCRAP0
+   * permanently overfull. See lib/scrap-pool.ts.
+   */
+  scrapGradeId String?
 
   // Free-form composition / custom fields entered per batch, stored as an
   // array of { key, value } objects. Keys are user-defined (Si, Fe, Cu, ...)
@@ -1101,8 +1118,10 @@ model ProductionRecord {
   items       ProductionItem[]
   charges     ProductionCharge[]
   resultGrade AlloyGrade?        @relation("HeatResult", fields: [resultGradeId], references: [id])
+  scrapGrade  AlloyGrade?        @relation("HeatScrap", fields: [scrapGradeId], references: [id])
 
   @@index([resultGradeId])
+  @@index([scrapGradeId])
   @@map("production_records")
 }
 

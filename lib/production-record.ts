@@ -47,4 +47,13 @@ export const recordInclude = {
     orderBy: [{ fromHeel: "asc" }, { form: "asc" }],
   },
   resultGrade: { select: { id: true, name: true, colorHex: true } },
+  /*
+   * The alloy this batch's scrap was booked to, when it is not the heat's own.
+   *
+   * Null on everything but a batch booked while scrap pooling was on. It is
+   * included here rather than fetched where it is needed because the DELETE
+   * and amend paths both have to give scrap back to the line it really went
+   * to, and this include is what both of them read the batch with.
+   */
+  scrapGrade: { select: { id: true, name: true } },
 } satisfies Prisma.ProductionRecordInclude;
