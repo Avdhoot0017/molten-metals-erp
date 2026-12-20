@@ -83,7 +83,7 @@ import {
   WEIGHT_UNIT,
 } from "@/lib/units";
 import { canWrite } from "@/lib/permissions";
-import { expectedScrapOf } from "@/lib/parts";
+import { expectedScrapOf, meltWeightOf } from "@/lib/parts";
 import type { ActivityType, UserRole } from "@/types";
 
 interface PartRef {
@@ -121,7 +121,17 @@ interface PartRef {
      * station: the castings the furnace already turned down, which still need
      * this work before they can be melted.
      */
-    activityType: { id: string; name: string; judgesRejects?: boolean };
+    activityType: {
+      id: string;
+      name: string;
+      judgesRejects?: boolean;
+      /**
+       * Where the gating comes off. Its POSITION in the route is what decides
+       * what a rejected casting weighs on its way to the melt - see
+       * meltWeightOf in lib/parts.ts.
+       */
+      cutsRunnerRaiser?: boolean;
+    };
   }>;
 }
 
@@ -294,6 +304,16 @@ export default function FettlingPage() {
    * once with the other reference data rather than per line.
    */
   const [grades, setGrades] = React.useState<Array<{ id: string; name: string }>>([]);
+  /*
+   * Whether the plant is pooling all scrap into one line, and what it is
+   * called. Carried on the grade list because the bench cannot read the
+   * settings endpoint - that is the admin's. Off until told otherwise, which
+   * is the honest default: it shows the real alloy destination.
+   */
+  const [scrapPool, setScrapPool] = React.useState<{
+    enabled: boolean;
+    grade: string;
+  }>({ enabled: false, grade: "SCRAP0" });
 
   const [isPageLoading, setIsPageLoading] = React.useState(true);
   const [isSaving, setIsSaving] = React.useState(false);
@@ -391,7 +411,10 @@ export default function FettlingPage() {
       const gradesData = await gradesRes.json().catch(() => null);
       if (!flowRequest.isLatest(ticket)) return;
       if (stagesData.success) setStages(stagesData.data || []);
-      if (gradesData?.success) setGrades(gradesData.data || []);
+      if (gradesData?.success) {
+        setGrades(gradesData.data || []);
+        if (gradesData.scrapPool) setScrapPool(gradesData.scrapPool);
+      }
       if (partsData.success) {
         const list = Array.isArray(partsData.data)
           ? partsData.data
@@ -1658,9 +1681,56 @@ export default function FettlingPage() {
                   const toRepair = parseInt(line.reworkQty) || 0;
                   const toMelt = Math.max(0, rej - toRepair);
                   const returnOptions = returnOptionsFor(line.partId, line.source);
+                  /*
+                   * What one of these castings weighs on its way to the melt.
+                   *
+                   * A casting keeps its gating until riser cutting takes it
+                   * off, so one turned down at decoring is a whole mould-full
+                   * - the pouring weight, not the finished weight. Reading the
+                   * finished weight there understated the scrap by the entire
+                   * runner system: 1.60 kg booked for a casting that is 2.30
+                   * kg of metal.
+                   *
+                   * Past riser cutting it is the casting alone, because the
+                   * gating has already been weighed onto the runner & riser
+                   * line and counting it twice would invent metal.
+                   */
+                  const gatingStillOn = (() => {
+                    const steps = part?.routeSteps ?? [];
+                    const cutAt = steps.find(
+                      (r) => r.activityType.cutsRunnerRaiser
+                    );
+                    // Nothing on this route ever takes the gating off, so a
+                    // casting rejected anywhere on it is a whole mould-full
+                    if (!cutAt) return true;
+                    const here = steps.find(
+                      (r) =>
+                        `STEP:${r.id}` === line.source ||
+                        `REJECT:${r.id}` === line.source ||
+                        `REWORK:${r.id}` === line.source
+                    );
+                    /*
+                     * Station unknown - a repair line taken off a bench, say.
+                     * A casting only reaches a repair bench by coming through
+                     * the route, riser cutting included, so its gating is
+                     * already off and already weighed.
+                     */
+                    if (!here) return false;
+                    // Still on only while riser cutting is yet to come
+                    return cutAt.sequence > here.sequence;
+                  })();
                   // Only melted pieces are scrap metal - one on the repair
                   // bench is still a casting
-                  const calculated = toMelt * (part?.weightPerPiece ?? 0);
+                  const meltWeight = part
+                    ? meltWeightOf(
+                        {
+                          weightPerPiece: part.weightPerPiece,
+                          pouringWeight: part.pouringWeight ?? null,
+                        },
+                        gatingStillOn
+                      )
+                    : 0;
+                  const calculated = toMelt * meltWeight;
                   /*
                    * What the runners off this line's castings should weigh.
                    *
@@ -2093,6 +2163,33 @@ export default function FettlingPage() {
                         const nominal = part?.alloyGrade ?? null;
                         const differs =
                           booked !== null && nominal !== null && booked.name !== nominal;
+                        /*
+                         * Pooling on and nothing chosen: there is no decision
+                         * for the bench to make, so it is told where the metal
+                         * goes instead of being asked.
+                         *
+                         * A line that already names a grade keeps its picker.
+                         * That is an older entry being corrected, and its
+                         * kilos are sitting on that alloy's line - showing the
+                         * pool instead would hide where the metal actually is.
+                         */
+                        if (scrapPool.enabled && !line.gradeId) {
+                          return (
+                            <div className="mt-3 max-w-xs">
+                              <span className="block text-sm font-medium text-[var(--foreground)]">
+                                Scrap goes to alloy
+                              </span>
+                              <p className="mt-1 text-sm text-[var(--foreground)]">
+                                {scrapPool.grade}
+                              </p>
+                              <p className="mt-1.5 text-xs text-[var(--muted)]">
+                                All scrap is being pooled into {scrapPool.grade}
+                                {nominal ? ` rather than split by alloy` : ""}.
+                                An admin can turn that off in Settings.
+                              </p>
+                            </div>
+                          );
+                        }
                         return (
                           <div className="mt-3 max-w-xs">
                             <Select
@@ -2249,7 +2346,8 @@ export default function FettlingPage() {
                                   >
                                     Adding {formatWeight(calculated)} of scrap to
                                     stock &mdash; {toMelt} x{" "}
-                                    {formatWeight(part?.weightPerPiece ?? 0)}.
+                                    {formatWeight(meltWeight)}
+                                    {gatingStillOn ? " (poured weight, runner still on)" : ""}.
                                     {off && (
                                       <>
                                         {" "}
@@ -2315,7 +2413,7 @@ export default function FettlingPage() {
                                 but a figure to sanity-check against stops a
                                 slipped decimal point going into stock. */}
                             {(() => {
-                              const nominal = rej * (part?.weightPerPiece ?? 0);
+                              const nominal = rej * meltWeight;
                               const typed = parseWeightInput(line.rejectedWeight);
                               const off =
                                 line.rejectedWeight.trim() !== "" &&
@@ -2327,8 +2425,7 @@ export default function FettlingPage() {
                                   }`}
                                 >
                                   Adding {formatWeight(nominal)} of scrap to stock
-                                  &mdash; {rej} x{" "}
-                                  {formatWeight(part?.weightPerPiece ?? 0)}.
+                                  &mdash; {rej} x {formatWeight(meltWeight)}.
                                   {off && (
                                     <>
                                       {" "}

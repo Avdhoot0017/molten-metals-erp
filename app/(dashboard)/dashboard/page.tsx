@@ -3,7 +3,6 @@
 import * as React from "react";
 import {
   Package,
-  Recycle,
   Factory,
   TrendingUp,
   ShoppingCart,
@@ -35,6 +34,12 @@ interface DashboardData {
     runnerRaiser: number;
     spillage: number;
     rejectedPart: number;
+    /**
+     * Scrap with no stream recorded, from the temporary pooling mode. Zero
+     * unless it has been used, and optional so an older server's reply still
+     * renders.
+     */
+    pooled?: number;
     totalScrap: number;
     total: number;
   };
@@ -200,30 +205,6 @@ export default function DashboardPage() {
 
   const totalAluminum = data.inventory.total;
 
-  // Share of total aluminium held as raw ingot vs recyclable scrap
-  const ingotShare = totalAluminum > 0 ? (data.inventory.ingot / totalAluminum) * 100 : 0;
-  const scrapShare = totalAluminum > 0 ? (data.inventory.totalScrap / totalAluminum) * 100 : 0;
-
-  const scrapTypes = [
-    {
-      label: "Runner & Raiser Scrap",
-      value: data.inventory.runnerRaiser,
-      iconClassName: "bg-blue-100",
-    },
-    {
-      label: "Spillage Scrap",
-      value: data.inventory.spillage,
-      iconClassName: "bg-orange-100",
-    },
-    {
-      label: "Rejected Part Scrap",
-      value: data.inventory.rejectedPart,
-      iconClassName: "bg-red-100",
-    },
-  ].map((scrap) => ({
-    ...scrap,
-    share: data.inventory.totalScrap > 0 ? (scrap.value / data.inventory.totalScrap) * 100 : 0,
-  }));
 
   // All-time production rolled up across every active part
   const partTotals = data.parts.reduce(
@@ -287,104 +268,15 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* ---------------------------------------------- Aluminium overview */}
-      <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Boxes className="h-5 w-5 text-[var(--primary)]" />
-          <h2 className="text-lg font-semibold text-[var(--foreground)]">
-            Aluminium Stock Overview
-          </h2>
-        </div>
-
-        {/* Headline totals: everything, then raw ingot, then all scrap */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <StatCard
-            title="Total Aluminium"
-            value={formatWeight(data.inventory.total)}
-            icon={Boxes}
-            description="Ingot + all scrap types"
-          />
-          <StatCard
-            title="Total Ingot Stock"
-            value={formatWeight(data.inventory.ingot)}
-            icon={Package}
-            description={`${ingotShare.toFixed(1)}% of total aluminium`}
-          />
-          <StatCard
-            title="Total Scrap"
-            value={formatWeight(data.inventory.totalScrap)}
-            icon={Recycle}
-            iconClassName="bg-amber-100"
-            description={`${scrapShare.toFixed(1)}% of total aluminium`}
-          />
-        </div>
-
-        {/* Ingot split by grade - the alloys are not interchangeable metal */}
-        <div>
-          <p className="mb-2 text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-            Ingot by grade
-          </p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {data.inventory.ingotByGrade.map((grade) => (
-              <StatCard
-                key={grade.type}
-                title={grade.label}
-                value={formatWeight(grade.quantity)}
-                icon={Package}
-                description={
-                  grade.quantity > 0
-                    ? `${grade.percentage.toFixed(1)}% of ingot${grade.description ? ` · ${grade.description}` : ""}`
-                    : `No stock${grade.description ? ` · ${grade.description}` : ""}`
-                }
-              />
-            ))}
-          </div>
-        </div>
-
-        {/* Scrap split by type */}
-        <div>
-          <p className="mb-2 text-xs font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-            Scrap by type
-          </p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {scrapTypes.map((scrap) => (
-              <StatCard
-                key={scrap.label}
-                title={scrap.label}
-                value={formatWeight(scrap.value)}
-                icon={Recycle}
-                iconClassName={scrap.iconClassName}
-                description={`${scrap.share.toFixed(1)}% of total scrap`}
-              />
-            ))}
-          </div>
-
-          {/* The same scrap cut the other way. Scrap carries the grade of the
-              heat it came off, so this is what may actually be re-melted into
-              each alloy - the figure above says nothing about that. */}
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className="text-xs text-[var(--muted-foreground)]">
-              Of which:
-            </span>
-            {data.inventory.scrapByGrade.map((grade) => (
-              <span
-                key={grade.id}
-                className="inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--card)] px-3 py-1 text-xs"
-              >
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: grade.hex }}
-                />
-                <span className="font-medium">{grade.name}</span>
-                <span className="text-[var(--muted-foreground)]">
-                  {formatWeight(grade.quantity)}
-                </span>
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-
+      {/*
+        * The aluminium stock overview used to sit here - total aluminium,
+        * ingot by grade, scrap by type and by alloy.
+        *
+        * Taken off this page on purpose: Inventory already shows all of it,
+        * per grade and per form, and the dashboard was repeating the same
+        * figures a click away from the screen that owns them. Parts Analytics
+        * is what the shop actually opens this page for, so it comes first.
+        */}
       {/* ------------------------------------------------ Parts analytics */}
       <div className="space-y-4">
         <div className="flex items-center gap-2">
@@ -762,6 +654,16 @@ export default function DashboardPage() {
                   value: data.inventory.rejectedPart,
                   color: "bg-red-500",
                 },
+                // The pooled line, drawn only when it holds something
+                ...(data.inventory.pooled
+                  ? [
+                      {
+                        label: "Pooled Scrap (SCRAP0)",
+                        value: data.inventory.pooled,
+                        color: "bg-slate-500",
+                      },
+                    ]
+                  : []),
               ].map((item) => (
                 <div key={item.label} className="space-y-2">
                   <div className="flex items-center justify-between text-sm">

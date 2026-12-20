@@ -11,6 +11,11 @@ import { getSession } from "@/lib/auth";
 import { canWrite } from "@/lib/permissions";
 import { gradeNameProblem, normaliseGradeName, materialType, MATERIAL_FORMS } from "@/lib/ingot";
 import { allGrades, ensureStockLines, gradeSelect } from "@/lib/grades";
+import {
+  SCRAP_POOL_GRADE,
+  isScrapPoolGrade,
+  isScrapPoolOn,
+} from "@/lib/scrap-pool";
 import { Prisma } from "@prisma/client";
 
 // GET - every grade, retired ones included: history still names them
@@ -26,6 +31,20 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       data: activeOnly ? grades.filter((g) => g.isActive) : grades,
+      /*
+       * Whether scrap is being pooled, carried on the reference data every
+       * screen already fetches.
+       *
+       * The shop floor has to be told where its scrap is going, and the
+       * fettling bench cannot read /api/settings at all - settings is the
+       * admin's resource. This is the one fact about the setting that is not
+       * admin business, so it rides along here rather than opening up the
+       * settings endpoint to everyone.
+       */
+      scrapPool: {
+        enabled: await isScrapPoolOn(),
+        grade: SCRAP_POOL_GRADE,
+      },
     });
   } catch (error) {
     console.error("Error fetching alloy grades:", error);
@@ -127,6 +146,35 @@ export async function PUT(request: NextRequest) {
     const existing = await prisma.alloyGrade.findUnique({ where: { id }, select: gradeSelect });
     if (!existing) {
       return NextResponse.json({ error: "That alloy is not on the list" }, { status: 404 });
+    }
+
+    /*
+     * SCRAP0 is not an alloy the admin maintains - it is the line the
+     * temporary pooling mode books to, and the code composes its name.
+     * Renaming it would leave every pooled kilo on a stock line nothing can
+     * find, and retiring it would stop the pool being charged back while
+     * scrap is still being booked into it.
+     */
+    if (isScrapPoolGrade(existing.name)) {
+      const renaming =
+        body.name !== undefined &&
+        normaliseGradeName(String(body.name)) !== existing.name;
+      if (renaming) {
+        return NextResponse.json(
+          {
+            error: `${existing.name} is the pooled scrap line, not an alloy - it cannot be renamed. Turn scrap pooling off in Settings > System instead.`,
+          },
+          { status: 400 }
+        );
+      }
+      if (body.isActive === false && (await isScrapPoolOn())) {
+        return NextResponse.json(
+          {
+            error: `${existing.name} cannot be retired while scrap pooling is on - scrap is still being booked to it. Turn pooling off first.`,
+          },
+          { status: 400 }
+        );
+      }
     }
 
     let name = existing.name;

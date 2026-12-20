@@ -263,7 +263,17 @@ const routeInclude = {
         // judgesRejects comes too: the production screen reads it to work out
         // whether this part's rejected-part weight is the furnace's figure or
         // the fettling shop's. See lib/parts.ts.
-        select: { id: true, name: true, judgesRejects: true },
+        //
+        // cutsRunnerRaiser with it, because WHERE that station sits in the
+        // route decides what a rejected casting weighs when it goes to the
+        // melt: still gated if the runner has not been cut off it yet, just
+        // the casting once it has. See meltWeightOf in lib/parts.ts.
+        select: {
+          id: true,
+          name: true,
+          judgesRejects: true,
+          cutsRunnerRaiser: true,
+        },
       },
     },
   },

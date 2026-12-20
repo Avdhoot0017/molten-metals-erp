@@ -10,6 +10,7 @@
  */
 import { SignJWT } from "jose";
 import prisma from "./lib/prisma";
+import { parseDateOnly } from "./lib/fettling";
 
 const BASE = process.env.TEST_BASE ?? "http://localhost:3100";
 const SECRET = new TextEncoder().encode(process.env.JWT_SECRET!);
@@ -122,8 +123,27 @@ async function main() {
   // Fixtures, all removed at the end
   const created = { parts: [] as string[], batches: [] as string[], activities: [] as string[] };
 
+  /*
+   * Scrap pooling is forced OFF for the duration, and put back afterwards.
+   *
+   * Every scrap assertion below is about the real material model - that an
+   * LM9 heat's spillage lands on the LM9 spillage line and nowhere else. The
+   * temporary pooling mode deliberately sends all of it to SCRAP0 instead, so
+   * with the switch on this whole suite fails by design and says nothing
+   * about whether the code is right. Pinning it here means the result does
+   * not depend on how the plant happens to have the switch set today. The
+   * pooling mode has its own suite - test-scrap-pool.tmp.ts.
+   */
+  const poolWas =
+    (await prisma.appSetting.findUnique({ where: { key: "scrapPoolEnabled" } }))
+      ?.value === "true";
+  if (poolWas) {
+    await call(admin, "/api/settings", "PUT", { scrapPoolEnabled: false });
+  }
+
   try {
     console.log("\nsetup");
+    check(`scrap pooling held off for this run (plant has it ${poolWas ? "ON" : "off"})`, true);
     {
       const r = await call(admin, "/api/activity-types", "PUT", {
         id: decoring.id,
@@ -742,8 +762,30 @@ async function main() {
      * the other to the melt - so they are two lines, counted apart, and the
      * day has to be writable in one entry.
      */
+    /*
+     * Someone who has not already decored today.
+     *
+     * A sheet is one entry per employee per process per day, and only today
+     * and yesterday are writable at all - so picking the first active name
+     * collided with whatever the shop had genuinely booked against that
+     * person this morning, and the suite failed on real work rather than on a
+     * bug. Their entry is theirs; this finds a free hand instead.
+     */
+    const busyToday = await prisma.fettlingActivity.findMany({
+      where: { activityTypeId: decoring.id, date: parseDateOnly(today) ?? undefined },
+      select: { employeeId: true },
+    });
     const employee3 = await prisma.employee.findFirst({
-      where: { isActive: true, id: { notIn: [employee.id, employee2.id] } },
+      where: {
+        isActive: true,
+        id: {
+          notIn: [
+            employee.id,
+            employee2.id,
+            ...busyToday.map((a) => a.employeeId),
+          ],
+        },
+      },
     });
     if (employee3) {
       const before = await prisma.partStage.findMany({ where: { partId: coredId } });
@@ -832,6 +874,10 @@ async function main() {
      * that any of this happened.
      * ----------------------------------------------------------------- */
     console.log("\ncleanup");
+    if (poolWas) {
+      const r = await call(admin, "/api/settings", "PUT", { scrapPoolEnabled: true });
+      check("scrap pooling switched back ON, as the plant had it", r.status === 200, JSON.stringify(r.body));
+    }
     for (const id of created.activities.reverse()) {
       const r = await call(admin, `/api/fettling?id=${id}`, "DELETE");
       check(`fettling entry ${id.slice(-6)} removed`, r.status === 200, JSON.stringify(r.body));

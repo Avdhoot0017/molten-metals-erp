@@ -3,6 +3,7 @@ import { getSession } from "@/lib/auth";
 import { canRead, canWrite } from "@/lib/permissions";
 import { getSettings, saveSettings, settingsForForm } from "@/lib/settings";
 import { parseWeightInput } from "@/lib/units";
+import { ensureScrapPoolGrade } from "@/lib/scrap-pool";
 
 // GET - the plant-wide settings, shaped for the form (weights in kg)
 export async function GET() {
@@ -56,6 +57,19 @@ export async function PUT(request: NextRequest) {
         );
       }
       payload.lowStockThreshold = parseWeightInput(raw);
+    }
+
+    /*
+     * Turning scrap pooling on creates SCRAP0 and its stock line first.
+     *
+     * Before the switch is saved, not after: the moment it is on, the next
+     * heat closed or fettling sheet saved books to that line, and a booking
+     * that has to invent its own material is how a line ends up with no grade
+     * and no form on it. Idempotent, so flipping the switch back and forth
+     * finds the same line with whatever is in it.
+     */
+    if (payload.scrapPoolEnabled === true || payload.scrapPoolEnabled === "true") {
+      await ensureScrapPoolGrade();
     }
 
     const { error } = await saveSettings(payload);

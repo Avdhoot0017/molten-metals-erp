@@ -27,6 +27,18 @@ export function useGrades(options: { activeOnly?: boolean } = {}) {
   const [grades, setGrades] = React.useState<GradeOption[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
   const [failed, setFailed] = React.useState(false);
+  /*
+   * Whether all scrap is being pooled into one line, and what that line is
+   * called. It rides on the grade list because it is a fact about the
+   * materials, and because the screens that need it cannot read the settings
+   * endpoint - that is admin-only. Off until the server says otherwise, so a
+   * failed read shows the real per-alloy destinations rather than claiming a
+   * pool that may not exist.
+   */
+  const [scrapPool, setScrapPool] = React.useState({
+    enabled: false,
+    grade: "SCRAP0",
+  });
 
   const load = React.useCallback(async () => {
     try {
@@ -36,6 +48,7 @@ export function useGrades(options: { activeOnly?: boolean } = {}) {
       const payload = await res.json();
       if (payload.success) {
         setGrades(payload.data ?? []);
+        if (payload.scrapPool) setScrapPool(payload.scrapPool);
         setFailed(false);
       } else {
         setFailed(true);
@@ -57,5 +70,5 @@ export function useGrades(options: { activeOnly?: boolean } = {}) {
     [grades]
   );
 
-  return { grades, active, isLoading, failed, reload: load };
+  return { grades, active, scrapPool, isLoading, failed, reload: load };
 }

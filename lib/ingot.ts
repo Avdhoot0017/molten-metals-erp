@@ -105,13 +105,17 @@ export function gradeNameProblem(raw: string): string | null {
   return null;
 }
 
-/** The form metal is held in: fresh ingot, or one of the scrap streams. */
+/**
+ * The form metal is held in: fresh ingot, one of the scrap streams, or the
+ * pooled line the temporary scrap-pool mode books to.
+ */
 export type MaterialForm =
   | "INGOT"
   | "RUNNER_RAISER"
   | "SPILLAGE"
   | "PIGGING"
-  | "REJECTED_PART";
+  | "REJECTED_PART"
+  | "SCRAP";
 
 export interface MaterialFormSpec {
   form: MaterialForm;
@@ -165,6 +169,62 @@ export const MATERIAL_FORMS: MaterialFormSpec[] = [
   },
 ];
 
+/**
+ * The alloy every pooled kilo is booked under, and its single stock line.
+ *
+ * This is the one grade name this module does know, and it is deliberate: it
+ * is not a foundry alloy the admin configures, it is a reserved bucket the
+ * temporary scrap-pool mode books to. See lib/scrap-pool.ts for the mode
+ * itself - this file only has to be able to compose and read the name.
+ */
+export const SCRAP_POOL_GRADE = "SCRAP0";
+export const SCRAP_POOL_FORM: MaterialForm = "SCRAP";
+export const SCRAP_POOL_TYPE = `${SCRAP_POOL_FORM}_${SCRAP_POOL_GRADE}` as AluminumType;
+
+/**
+ * The pooled line, held apart from MATERIAL_FORMS on purpose.
+ *
+ * Every grid, picker and total in the app walks MATERIAL_FORMS once per
+ * grade. Adding a sixth entry there would give LM6, LM9 and every other alloy
+ * a permanently empty "scrap" card, because the pool is not a form those
+ * grades are ever held in - only SCRAP0 is. So the per-grade list is left
+ * exactly as it was, and this spec is added back in the two places that need
+ * it: reading a composed name, and listing the forms of one grade.
+ */
+export const SCRAP_POOL_FORM_SPEC: MaterialFormSpec = {
+  form: SCRAP_POOL_FORM,
+  label: "Pooled Scrap",
+  description: "All scrap, every alloy together - temporary pooling mode",
+  isScrap: true,
+};
+
+/** Every form a name may be composed from, the pooled line included. */
+export const ALL_MATERIAL_FORMS: MaterialFormSpec[] = [
+  ...MATERIAL_FORMS,
+  SCRAP_POOL_FORM_SPEC,
+];
+
+/** True for the one grade that holds the pool rather than real stock lines. */
+export function isScrapPoolGrade(grade: string): boolean {
+  return grade.toUpperCase() === SCRAP_POOL_GRADE;
+}
+
+/** True for the pooled stock line itself. */
+export function isScrapPoolType(type: AluminumType): boolean {
+  return type === SCRAP_POOL_TYPE;
+}
+
+/**
+ * The forms one grade is actually held in.
+ *
+ * SCRAP0 holds the pool and nothing else - it has no ingot, and its whole
+ * point is that the four streams are not kept apart. Every real alloy holds
+ * the five it always has.
+ */
+export function formsForGrade(grade: string): MaterialFormSpec[] {
+  return isScrapPoolGrade(grade) ? [SCRAP_POOL_FORM_SPEC] : MATERIAL_FORMS;
+}
+
 /** Every form except fresh ingot - the scrap streams. */
 export type ScrapForm = Exclude<MaterialForm, "INGOT">;
 
@@ -181,13 +241,25 @@ export function materialType(form: MaterialForm, grade: string): AluminumType {
   return `${form}_${grade}` as AluminumType;
 }
 
+/**
+ * The stock line a given form and grade of SCRAP actually lands on.
+ *
+ * The only place that decides it. Hand it the grade the scrap was BOOKED
+ * under - the stored one, never today's setting - and it answers with the
+ * single pooled line for SCRAP0 and the ordinary grade-and-form line for
+ * every real alloy.
+ */
+export function scrapLineFor(form: MaterialForm, grade: string): AluminumType {
+  return isScrapPoolGrade(grade) ? SCRAP_POOL_TYPE : materialType(form, grade);
+}
+
 /** Splits an enum value back into its form and grade. */
 export function parseMaterialType(type: AluminumType): {
   form: MaterialForm;
   grade: string;
 } {
   // Longest form name first, so RUNNER_RAISER is not read as RUNNER
-  const spec = [...MATERIAL_FORMS]
+  const spec = [...ALL_MATERIAL_FORMS]
     .sort((a, b) => b.form.length - a.form.length)
     .find((f) => type.startsWith(`${f.form}_`));
   if (!spec) {
@@ -212,12 +284,15 @@ export function gradeName(type: AluminumType): string {
 }
 
 export function formSpec(form: MaterialForm): MaterialFormSpec {
-  return MATERIAL_FORMS.find((f) => f.form === form) ?? MATERIAL_FORMS[0];
+  return ALL_MATERIAL_FORMS.find((f) => f.form === form) ?? MATERIAL_FORMS[0];
 }
 
 /** Full display name for a stock line, e.g. "LM9 Spillage". */
 export function materialLabel(type: AluminumType): string {
   const { form, grade } = parseMaterialType(type);
+  // The pool is one line under one name. "SCRAP0 Pooled Scrap" says the same
+  // thing twice, and SCRAP0 is what the shop floor calls it.
+  if (form === SCRAP_POOL_FORM) return grade;
   return `${grade} ${formSpec(form).label}`;
 }
 
@@ -235,12 +310,17 @@ export function gradeSpec(
 }
 
 export function ingotTypesFor(grades: GradeRef[]): AluminumType[] {
-  return grades.map((g) => materialType("INGOT", g.name));
+  // SCRAP0 is never bought and never poured fresh, so it has no ingot line
+  return grades
+    .filter((g) => !isScrapPoolGrade(g.name))
+    .map((g) => materialType("INGOT", g.name));
 }
 
 export function scrapTypesFor(grades: GradeRef[]): AluminumType[] {
-  return SCRAP_FORMS.flatMap((f) =>
-    grades.map((g) => materialType(f.form, g.name))
+  return grades.flatMap((g) =>
+    formsForGrade(g.name)
+      .filter((f) => f.isScrap)
+      .map((f) => materialType(f.form, g.name))
   );
 }
 
@@ -251,7 +331,9 @@ export function materialTypesFor(grades: GradeRef[]): AluminumType[] {
 
 /** The scrap lines belonging to one grade - what a heat of it may re-melt. */
 export function scrapTypesForGrade(grade: string): AluminumType[] {
-  return SCRAP_FORMS.map((f) => materialType(f.form, grade));
+  return formsForGrade(grade)
+    .filter((f) => f.isScrap)
+    .map((f) => materialType(f.form, grade));
 }
 
 /** A grade with its ingot stock line and label, for the ingot pickers. */
@@ -262,12 +344,16 @@ export interface IngotGrade extends GradeRef {
 }
 
 export function ingotGradesFor(grades: GradeRef[]): IngotGrade[] {
-  return grades.map((g, index) => ({
-    ...g,
-    type: materialType("INGOT", g.name),
-    label: `${g.name} Ingot`,
-    hex: gradeHex(g, index),
-  }));
+  // The pool is not an ingot anyone can charge as one, so it is left out of
+  // the ingot pickers entirely
+  return grades
+    .filter((g) => !isScrapPoolGrade(g.name))
+    .map((g, index) => ({
+      ...g,
+      type: materialType("INGOT", g.name),
+      label: `${g.name} Ingot`,
+      hex: gradeHex(g, index),
+    }));
 }
 
 // --------------------------------------------------------------- aggregation
@@ -299,7 +385,7 @@ export function totalForGrade(
   quantities: Partial<Record<AluminumType, number>>,
   grade: string
 ): number {
-  return MATERIAL_FORMS.reduce(
+  return formsForGrade(grade).reduce(
     (sum, f) => sum + (quantities[materialType(f.form, grade)] ?? 0),
     0
   );
@@ -340,15 +426,19 @@ export function scrapSplit(
   grades: GradeRef[]
 ): GradeSlice[] {
   const total = totalScrapHeld(quantities, grades);
-  return ingotGradesFor(grades).map((g) => {
-    const quantity = SCRAP_FORMS.reduce(
-      (sum, f) => sum + (quantities[materialType(f.form, g.name)] ?? 0),
+  // Every grade gets a row, the pool included - it is scrap held, and leaving
+  // it out would make the split add up to less than the total it is a split of
+  return grades.map((g, index) => {
+    const pooled = isScrapPoolGrade(g.name);
+    const quantity = scrapTypesForGrade(g.name).reduce(
+      (sum, type) => sum + (quantities[type] ?? 0),
       0
     );
     return {
       ...g,
-      type: materialType("RUNNER_RAISER", g.name),
-      label: `${g.name} Scrap`,
+      type: pooled ? SCRAP_POOL_TYPE : materialType("RUNNER_RAISER", g.name),
+      label: pooled ? g.name : `${g.name} Scrap`,
+      hex: gradeHex(g, index),
       quantity,
       percentage: total > 0 ? (quantity / total) * 100 : 0,
     };

@@ -9,7 +9,8 @@
 import prisma from "@/lib/prisma";
 import type { Prisma } from "@prisma/client";
 import {
-  MATERIAL_FORMS,
+  ALL_MATERIAL_FORMS,
+  formsForGrade,
   materialType,
   type GradeRef,
 } from "@/lib/ingot";
@@ -75,8 +76,8 @@ export async function resolveGrade(
   const byName = pool.find((g) => g.name === value.toUpperCase());
   if (byName) return byName;
 
-  // "INGOT_LM9" and friends: strip the form off the front
-  const form = [...MATERIAL_FORMS]
+  // "INGOT_LM9" and friends - SCRAP_SCRAP0 included: strip the form off front
+  const form = [...ALL_MATERIAL_FORMS]
     .sort((a, b) => b.form.length - a.form.length)
     .find((f) => value.startsWith(`${f.form}_`));
   if (form) {
@@ -99,7 +100,9 @@ export async function ensureStockLines(
   client: Prisma.TransactionClient | typeof prisma = prisma
 ): Promise<void> {
   await client.inventory.createMany({
-    data: MATERIAL_FORMS.map((f) => ({
+    // The forms this grade is actually held in - five for a real alloy, and
+    // for SCRAP0 the single pooled line and nothing else
+    data: formsForGrade(grade.name).map((f) => ({
       type: materialType(f.form, grade.name),
       gradeId: grade.id,
       form: f.form,

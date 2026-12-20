@@ -17,6 +17,8 @@ import { readFileSync } from "node:fs";
 import { elementsForSpec, hasCompositionSpec } from "./lib/composition";
 import { filterOptions, optionMatches } from "./lib/search";
 import { expectedScrapOf } from "./lib/parts";
+import { suggestedHeel } from "./lib/production";
+import { parseWeightInput } from "./lib/units";
 
 let passed = 0;
 const failures: string[] = [];
@@ -349,6 +351,134 @@ console.log("\nthe runner & riser box suggests what the drawing says");
     "...shown, never filled in",
     !/runnerRaiserWeight: String\(runnerExpected/.test(fett),
     "a calculated figure would be saved as a weighed one"
+  );
+}
+
+/*
+ * ---- the furnace leftover on Update Batch ---------------------------------
+ *
+ * The box proposed "everything charged less everything poured", which is the
+ * metal in the bhatti BEFORE any of it was ladled out. The figure stored on
+ * the batch is net of its pigging - the server says so in as many words - so
+ * the two could never agree, the "it was saved as X before" hint fired on
+ * every batch that had pigged anything, and an admin who saved without
+ * retyping inflated the heel by the pigging and the spillage together. The
+ * next heat then carried in metal that was already stock on the floor.
+ *
+ * This is the screen's own sum, so it is checked here.
+ */
+const heelSuggestion = (
+  charge: number,
+  poured: number,
+  spillage: number,
+  pigging: number
+) => Math.max(0, suggestedHeel(charge, poured) - (spillage + pigging));
+
+check(
+  "the castings stage is unchanged - nothing has been spilt or pigged yet",
+  heelSuggestion(100000, 40000, 0, 0) === 60000,
+  String(heelSuggestion(100000, 40000, 0, 0))
+);
+check(
+  "pigged metal is not left standing in the furnace as well",
+  heelSuggestion(100000, 40000, 0, 50000) === 10000,
+  String(heelSuggestion(100000, 40000, 0, 50000))
+);
+check(
+  "...nor is spillage, which is on the floor",
+  heelSuggestion(100000, 40000, 12000, 0) === 48000,
+  String(heelSuggestion(100000, 40000, 12000, 0))
+);
+check(
+  "...and both together come off",
+  heelSuggestion(100000, 40000, 12000, 18000) === 30000,
+  String(heelSuggestion(100000, 40000, 12000, 18000))
+);
+check(
+  "a heat that pigged out more than was left never suggests a negative",
+  heelSuggestion(100000, 40000, 0, 90000) === 0,
+  String(heelSuggestion(100000, 40000, 0, 90000))
+);
+
+/*
+ * The real batch this was found on: 184.05 kg charged, 12.45 kg poured,
+ * 12 kg spilt, 18 kg pigged, 104.8 kg recorded as left.
+ *
+ * The old sum proposed 171.6 kg over a stored 104.8 - a 66.8 kg jump waiting
+ * for anyone who pressed save. It still does not land on 104.8, and that is
+ * right: the rest is dross the arithmetic cannot see and the operator could.
+ * What matters is that the gap is no longer 30 kg of metal already counted as
+ * stock.
+ */
+{
+  const old = suggestedHeel(184050, 12450);
+  const now = heelSuggestion(184050, 12450, 12000, 18000);
+  check("the real batch no longer double-counts its spillage and pigs", now === old - 30000, `${old} -> ${now}`);
+  check("...and the figure proposed is below what went in", now < 184050);
+}
+
+/*
+ * A source check, because the sum above is only the screen's if the screen
+ * actually uses it. The deduction is one line that a later edit could quietly
+ * drop while every assertion here kept passing.
+ */
+{
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+  check(
+    "the production screen subtracts what left the furnace from its suggestion",
+    /suggestedHeel\(completionCharge, expectedFromParts\.poured\) - leftFurnaceAsScrap/.test(src)
+  );
+  check(
+    "...and builds that from the spillage and pigging on the form",
+    /leftFurnaceAsScrap =\s*\n?\s*parseWeightInput\(formData\.spillageScrap\) \+\s*\n?\s*parseWeightInput\(formData\.piggingScrap\)/.test(src)
+  );
+}
+
+/*
+ * ---- rejected castings must be weighed where they are judged -------------
+ *
+ * A rejected casting is metal. Counting two as bad and leaving the weight at
+ * nothing booked the castings as scrapped and the metal as never having
+ * existed, so the heat balanced only because the loss was hidden and the
+ * rejected-part line never got its kilos. The screen now refuses to save.
+ *
+ * It must bite ONLY where this screen collects the figure. A decored heat's
+ * rejects are weighed in the fettling shop, so a zero on the batch is right
+ * there - and blocking it would make every decored heat unsaveable.
+ */
+const saveBlocked = (
+  rejectedWeightHere: boolean,
+  rejectedCount: number,
+  typed: string
+) => rejectedWeightHere && rejectedCount > 0 && parseWeightInput(typed) <= 0;
+
+check("rejects with a blank weight stop the save", saveBlocked(true, 2, ""));
+check("...and a typed zero stops it too - a casting is never 0 kg", saveBlocked(true, 2, "0"));
+check("...and so does a zero written out", saveBlocked(true, 2, "0.00"));
+check("a real weight lets it through", !saveBlocked(true, 2, "3.2"));
+check("no rejects, nothing to weigh", !saveBlocked(true, 0, ""));
+check(
+  "a decored heat is never blocked - its rejects are weighed in fettling",
+  !saveBlocked(false, 20, "")
+);
+check(
+  "...however many were turned down",
+  !saveBlocked(false, 999, "0")
+);
+
+/*
+ * The source check: the button has to actually read it, and it has to stay
+ * joined to the furnace-full rule rather than replacing it.
+ */
+{
+  const src = readFileSync("app/(dashboard)/production/page.tsx", "utf8");
+  check(
+    "the save button is disabled on a missing rejected weight",
+    /disabled=\{\s*\n?\s*\(batchModal === "create" && furnaceIsFull\) \|\|\s*\n?\s*rejectedWeightMissing/.test(src)
+  );
+  check(
+    "...and the rule is gated on this screen collecting the figure",
+    /rejectedWeightMissing =\s*\n?\s*rejectedWeightHere &&/.test(src)
   );
 }
 

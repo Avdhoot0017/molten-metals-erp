@@ -23,6 +23,16 @@ export interface AppSettings {
   currency: string;
   weightUnit: string;
   dateFormat: string;
+  /**
+   * TEMPORARY: pool every kilo of scrap into one material instead of keeping
+   * a line per alloy.
+   *
+   * Off is the real behaviour and the default - scrap carries the grade of the
+   * heat it came off, as lib/ingot.ts describes. On, every scrap stream from
+   * every alloy is booked to the single SCRAP0 line. Flipped by hand by an
+   * admin and nothing else; see lib/scrap-pool.ts.
+   */
+  scrapPoolEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -34,6 +44,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   currency: "INR",
   weightUnit: "kg",
   dateFormat: "DD/MM/YYYY",
+  // Off: the foundry's real material model, until an admin says otherwise
+  scrapPoolEnabled: false,
 };
 
 /** Reads every setting, falling back to the default for anything unset. */
@@ -60,6 +72,14 @@ export async function getSettings(): Promise<AppSettings> {
     currency: text("currency", DEFAULT_SETTINGS.currency),
     weightUnit: text("weightUnit", DEFAULT_SETTINGS.weightUnit),
     dateFormat: text("dateFormat", DEFAULT_SETTINGS.dateFormat),
+    /*
+     * Only the exact string "true" turns it on.
+     *
+     * A missing row, an empty one, or anything unreadable means off - which
+     * is the normal material model, so a setting that cannot be read falls
+     * back to booking scrap honestly rather than quietly pooling it.
+     */
+    scrapPoolEnabled: stored.get("scrapPoolEnabled")?.trim() === "true",
   };
 }
 
@@ -92,6 +112,17 @@ export async function saveSettings(
       return { error: `${key} is too long (300 characters max)` };
     }
     writes.push({ key, value });
+  }
+
+  if (input.scrapPoolEnabled !== undefined) {
+    const raw = input.scrapPoolEnabled;
+    // The form sends a real boolean; an older caller may send the string
+    const on = raw === true || raw === "true";
+    const off = raw === false || raw === "false";
+    if (!on && !off) {
+      return { error: "Scrap pooling must be on or off" };
+    }
+    writes.push({ key: "scrapPoolEnabled", value: on ? "true" : "false" });
   }
 
   if (input.lowStockThreshold !== undefined) {

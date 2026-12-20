@@ -15,7 +15,12 @@ import {
   rejectKey,
   type RouteStepRef,
 } from "./lib/pieces";
-import { fettlingScrapMovements } from "./lib/fettling";
+import {
+  fettlingScrapMovements,
+  rejectedScrapWeight,
+  scrapDelta,
+} from "./lib/fettling";
+import { meltWeightOf } from "./lib/parts";
 
 let passed = 0;
 const failures: string[] = [];
@@ -316,6 +321,159 @@ check(
     },
   ]),
   { RUNNER_RAISER_LM6: 500 }
+);
+
+/*
+ * ---- scrap pooling -------------------------------------------------------
+ *
+ * The temporary mode that books every stream, off every alloy, to one line.
+ * Tested here rather than through a server because the whole feature is a
+ * question of which stock line a weight lands on, and that is this function.
+ */
+check(
+  "pooled: a line booked to SCRAP0 puts its runner on the one pooled line",
+  scrap([
+    {
+      partsRejected: 0,
+      runnerRaiserWeight: 8400,
+      grade: { name: "SCRAP0" },
+      part: part6,
+    },
+  ]),
+  { SCRAP_SCRAP0: 8400 }
+);
+
+check(
+  "pooled: rejects and runner off the same line add together, not apart",
+  scrap([
+    {
+      partsRejected: 2,
+      rejectedWeight: 1900,
+      runnerRaiserWeight: 500,
+      grade: { name: "SCRAP0" },
+      part: part6,
+    },
+  ]),
+  { SCRAP_SCRAP0: 2400 }
+);
+
+check(
+  "pooled: two different alloys land on the same line, no bifurcation",
+  scrap([
+    { partsRejected: 0, runnerRaiserWeight: 3000, grade: { name: "SCRAP0" }, part: part6 },
+    { partsRejected: 0, runnerRaiserWeight: 2000, grade: { name: "SCRAP0" }, part: part9 },
+  ]),
+  { SCRAP_SCRAP0: 5000 }
+);
+
+check(
+  "unpooled alongside pooled: a line that names a real alloy still splits",
+  scrap([
+    { partsRejected: 0, runnerRaiserWeight: 3000, grade: { name: "SCRAP0" }, part: part6 },
+    { partsRejected: 0, runnerRaiserWeight: 2000, grade: { name: "LM9" }, part: part9 },
+  ]),
+  { SCRAP_SCRAP0: 3000, RUNNER_RAISER_LM9: 2000 }
+);
+
+check(
+  "a line with no grade is unaffected by the mode - it falls back to the part",
+  scrap([{ partsRejected: 0, runnerRaiserWeight: 1000, part: part6 }]),
+  { RUNNER_RAISER_LM6: 1000 }
+);
+
+/*
+ * The reversal, which is the whole reason the grade is stored.
+ *
+ * `before` is what the entry used to be responsible for and `after` is what
+ * it is now. A pooled entry that is later corrected has to come off the
+ * pooled line - if the mode being switched off made this reverse against LM6
+ * instead, LM6 would be credited metal it never held and SCRAP0 would stay
+ * overfull for good.
+ */
+{
+  const before = fettlingScrapMovements([
+    { partsRejected: 0, runnerRaiserWeight: 8400, grade: { name: "SCRAP0" }, part: part6 },
+  ]);
+  const after = fettlingScrapMovements([
+    { partsRejected: 0, runnerRaiserWeight: 6000, grade: { name: "SCRAP0" }, part: part6 },
+  ]);
+  check(
+    "correcting a pooled entry takes the difference off the pooled line",
+    Object.fromEntries(scrapDelta(before, after)),
+    { SCRAP_SCRAP0: -2400 }
+  );
+}
+
+{
+  const before = fettlingScrapMovements([
+    { partsRejected: 0, runnerRaiserWeight: 8400, grade: { name: "SCRAP0" }, part: part6 },
+  ]);
+  const after = fettlingScrapMovements([]);
+  check(
+    "deleting a pooled entry gives the metal back to SCRAP0, not to LM6",
+    Object.fromEntries(scrapDelta(before, after)),
+    { SCRAP_SCRAP0: -8400 }
+  );
+}
+
+/*
+ * ---- what a rejected casting weighs on its way to the melt ---------------
+ *
+ * It was the finished part's weight everywhere. A casting keeps its gating
+ * until riser cutting, so one turned down at decoring is a whole mould-full:
+ * a part poured at 2.30 kg and finished at 1.60 was booking 1.60 and losing
+ * 0.70 kg of runner per casting. Past riser cutting it IS just the casting,
+ * because the gating has already been weighed onto its own line.
+ */
+const gated = { weightPerPiece: 1600, pouringWeight: 2300 };
+
+check("before riser cutting a reject is the whole mould-full", meltWeightOf(gated, true), 2300);
+check("after it, just the casting - its runner is already booked", meltWeightOf(gated, false), 1600);
+check("the default is the old answer, for a caller that cannot read the route", meltWeightOf(gated), 1600);
+check(
+  "a part with no pouring weight can only be its own weight",
+  meltWeightOf({ weightPerPiece: 1600, pouringWeight: null }, true),
+  1600
+);
+check(
+  "...and so is one whose weights were entered the wrong way round",
+  meltWeightOf({ weightPerPiece: 2300, pouringWeight: 1600 }, true),
+  2300
+);
+
+check(
+  "an unweighed decoring reject books the poured weight, not the part weight",
+  rejectedScrapWeight({
+    partsRejected: 2,
+    gatingStillOn: true,
+    part: gated,
+  }),
+  4600
+);
+check(
+  "...and a weighed figure still beats the calculation outright",
+  rejectedScrapWeight({
+    partsRejected: 2,
+    rejectedWeight: 3900,
+    gatingStillOn: true,
+    part: gated,
+  }),
+  3900
+);
+check(
+  "...and pieces sent for repair are not scrap at any weight",
+  rejectedScrapWeight({
+    partsRejected: 2,
+    reworkQty: 2,
+    gatingStillOn: true,
+    part: gated,
+  }),
+  0
+);
+check(
+  "an entry that cannot say where it sits keeps the weight it always had",
+  rejectedScrapWeight({ partsRejected: 2, part: gated }),
+  3200
 );
 
 console.log(

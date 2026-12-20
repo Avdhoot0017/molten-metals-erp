@@ -23,6 +23,11 @@ import {
   type MaterialForm,
   SCRAP_FORMS,
 } from "@/lib/ingot";
+import {
+  SCRAP_POOL_GRADE,
+  scrapDestinationGradeId,
+  scrapLineFor,
+} from "@/lib/scrap-pool";
 import { activeGrades, resolveGrade } from "@/lib/grades";
 import { ChargeRefused, parseChargeLines, type ChargeLine } from "@/lib/charge";
 import type { AluminumType } from "@/types";
@@ -59,6 +64,11 @@ function batchMovements(batch: {
   /** Metal poured into pigs, on its own stock line so it can be charged back. */
   piggingScrap?: number;
   rejectedPartScrap: number;
+  /**
+   * The alloy this batch's scrap was actually booked to, when that is not the
+   * heat's own. Null is the normal case and means the heat's own alloy.
+   */
+  scrapGrade?: { name: string } | null;
 }): Map<AluminumType, number> {
   const moves = new Map<AluminumType, number>();
   const add = (type: AluminumType, amount: number) => {
@@ -80,8 +90,16 @@ function batchMovements(batch: {
     add(materialType(line.form as MaterialForm, line.grade.name), -line.weight);
   }
 
-  // Scrap coming off arrives on the alloy the heat came out as
-  const grade = gradeName(batch.ingotGrade as AluminumType);
+  /*
+   * Scrap coming off arrives on the alloy the heat came out as - unless this
+   * batch booked it somewhere else and said so.
+   *
+   * Read from the batch, never from the pooling setting. A batch booked to
+   * SCRAP0 has to be given its kilos back out of SCRAP0 even if the mode was
+   * switched off in between; reading the setting here would credit an alloy
+   * line that never held the metal and leave the pool overfull for good.
+   */
+  const grade = batch.scrapGrade?.name ?? gradeName(batch.ingotGrade as AluminumType);
   const made: Record<string, number> = {
     RUNNER_RAISER: batch.runnerRaiserScrap,
     SPILLAGE: batch.spillageScrap,
@@ -97,8 +115,12 @@ function batchMovements(batch: {
     PIGGING: batch.piggingScrap ?? 0,
     REJECTED_PART: batch.rejectedPartScrap,
   };
+  /*
+   * Pooled, all four streams land on the one line, so they add together there
+   * rather than each writing its own. scrapLineFor is what decides.
+   */
   for (const form of SCRAP_FORMS) {
-    add(materialType(form.form, grade), made[form.form] ?? 0);
+    add(scrapLineFor(form.form, grade), made[form.form] ?? 0);
   }
 
   return moves;
@@ -695,9 +717,29 @@ async function amendBatch(
     }
   }
 
+  /*
+   * Where the corrected scrap goes - the same sticky rule completeBatch uses.
+   *
+   * A batch that has already put metal on a line keeps that line, so a
+   * correction adjusts the figure where the metal is rather than moving kilos
+   * from one alloy to another behind the admin's back. Only a batch with no
+   * scrap booked at all takes today's setting.
+   */
+  const amendScrapBooked =
+    record.runnerRaiserScrap +
+    record.spillageScrap +
+    (record.piggingScrap ?? 0) +
+    record.rejectedPartScrap;
+  const amendScrapGradeId =
+    record.scrapGradeId ??
+    (amendScrapBooked > 0 ? null : await scrapDestinationGradeId());
+
   const next = {
     ...charge.charge.legacy,
     resultGradeId: charge.charge.resultGrade.id,
+    scrapGradeId: amendScrapGradeId,
+    // The same destination in the shape batchMovements reads it
+    scrapGrade: amendScrapGradeId ? { name: SCRAP_POOL_GRADE } : null,
     runnerRaiserScrap: output.runnerRaiserScrap,
     spillageScrap: output.spillageScrap,
     piggingScrap: output.piggingScrap,
@@ -762,8 +804,11 @@ async function amendBatch(
      */
     await tx.productionCharge.deleteMany({ where: { productionRecordId: id } });
 
-    const { charges: chargeLines, ...columns } = next;
+    // scrapGrade is the relation shape batchMovements needs, not a column;
+    // scrapGradeId beside it is the one that is written
+    const { charges: chargeLines, scrapGrade: scrapGradeRef, ...columns } = next;
     void chargeLines;
+    void scrapGradeRef;
 
     const updated = await tx.productionRecord.update({
       where: { id },
@@ -948,6 +993,13 @@ async function completeBatch(
     spillageScrap: number;
     piggingScrap: number;
     rejectedPartScrap: number;
+    /**
+     * The alloy this batch's scrap is already booked to, when that is not the
+     * heat's own. Null means the heat's own, which is every batch booked
+     * outside the temporary pooling mode.
+     */
+    scrapGradeId: string | null;
+    scrapGrade: { name: string } | null;
     notes: string | null;
     /** Null for a batch recorded before furnace tracking. */
     furnace: { name: string; capacity: number | null } | null;
@@ -1319,7 +1371,34 @@ async function completeBatch(
 
 
   // Scrap takes the grade of the heat it came off
-  const batchGrade = gradeName(record.ingotGrade as never);
+  const heatGrade = gradeName(record.ingotGrade as never);
+
+  /*
+   * Where this batch's scrap goes - and it is decided ONCE, then written down.
+   *
+   * A batch keeps the destination it first booked to for the rest of its
+   * life, whatever the pooling switch says later. Three cases:
+   *
+   *  - already carries a scrapGrade: it was booked to SCRAP0, and it stays
+   *    booked to SCRAP0, so a correction adjusts the line that holds the
+   *    metal instead of moving kilos between two lines;
+   *  - already has a scrap figure but no scrapGrade: it was booked per alloy
+   *    before pooling was turned on, and that is where its metal is;
+   *  - nothing booked yet: today's setting decides.
+   *
+   * Without the first two, turning the switch over would silently restate
+   * batches that are already on the shelf.
+   */
+  const scrapAlreadyBooked =
+    record.runnerRaiserScrap +
+    record.spillageScrap +
+    (record.piggingScrap ?? 0) +
+    record.rejectedPartScrap;
+  const pooledGradeId =
+    record.scrapGradeId ??
+    (scrapAlreadyBooked > 0 ? null : await scrapDestinationGradeId());
+  const batchGrade = record.scrapGrade?.name
+    ?? (pooledGradeId ? SCRAP_POOL_GRADE : heatGrade);
 
   /*
    * A correction that lowers a scrap figure takes metal back out of stock, and
@@ -1340,7 +1419,7 @@ async function completeBatch(
     for (const r of reductions) {
       const delta = r.now - r.was;
       if (delta >= 0) continue;
-      const type = materialType(r.form, batchGrade);
+      const type = scrapLineFor(r.form, batchGrade);
       const stock = await prisma.inventory.findUnique({ where: { type } });
       const available = stock?.quantity ?? 0;
       if (available + delta < 0) {
@@ -1423,6 +1502,13 @@ async function completeBatch(
         spillageScrap: spillageScrapNum,
         piggingScrap: piggingScrapNum,
         rejectedPartScrap: rejectedPartScrapNum,
+        /*
+         * Written the first time this batch books any scrap, and never
+         * rewritten: `pooledGradeId` is the batch's own stored value when it
+         * has one. This is what DELETE and amend read to give the metal back
+         * to the line that actually holds it.
+         */
+        scrapGradeId: pooledGradeId,
         metalRemaining: heel,
         totalScrap,
         efficiency,
@@ -1448,23 +1534,23 @@ async function completeBatch(
      */
     const scrapGenerated = [
       {
-        type: materialType("RUNNER_RAISER", batchGrade),
+        type: scrapLineFor("RUNNER_RAISER", batchGrade),
         amount: runnerRaiserScrapNum,
         already: record.runnerRaiserScrap,
       },
       {
-        type: materialType("SPILLAGE", batchGrade),
+        type: scrapLineFor("SPILLAGE", batchGrade),
         amount: spillageScrapNum,
         already: record.spillageScrap,
       },
       {
         // Its own line, so a later heat can be charged with pigs by name
-        type: materialType("PIGGING", batchGrade),
+        type: scrapLineFor("PIGGING", batchGrade),
         amount: piggingScrapNum,
         already: record.piggingScrap,
       },
       {
-        type: materialType("REJECTED_PART", batchGrade),
+        type: scrapLineFor("REJECTED_PART", batchGrade),
         amount: rejectedPartScrapNum,
         already: record.rejectedPartScrap,
       },
