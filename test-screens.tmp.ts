@@ -19,6 +19,7 @@ import { filterOptions, optionMatches } from "./lib/search";
 import { expectedScrapOf } from "./lib/parts";
 import { suggestedHeel } from "./lib/production";
 import { parseWeightInput } from "./lib/units";
+import { isScrapType, isScrapPoolType } from "./lib/ingot";
 
 let passed = 0;
 const failures: string[] = [];
@@ -481,6 +482,30 @@ check(
     /rejectedWeightMissing =\s*\n?\s*rejectedWeightHere &&/.test(src)
   );
 }
+
+/*
+ * ---- what the inventory page draws while scrap is pooled -----------------
+ *
+ * Display only. With pooling on the page shows the pooled line and no other
+ * scrap line; with it off every line is back. Nothing here moves a kilo or
+ * changes what may be charged - the stock is all still on the books, and the
+ * production screen can still re-melt it.
+ */
+const drawn = (type: string, pooling: boolean) =>
+  isScrapType(type) && (!pooling || isScrapPoolType(type));
+
+check("pooling on: the pooled line is drawn", drawn("SCRAP_SCRAP0", true));
+check("...and LM6 runner is not", !drawn("RUNNER_RAISER_LM6", true));
+check("...nor LM9 spillage", !drawn("SPILLAGE_LM9", true));
+check("...nor LM25 pigging", !drawn("PIGGING_LM25", true));
+check("...nor a rejected-part line", !drawn("REJECTED_PART_LM16", true));
+
+check("pooling off: every scrap line is back", drawn("RUNNER_RAISER_LM6", false));
+check("...the pooled line included", drawn("SCRAP_SCRAP0", false));
+check("...and spillage too", drawn("SPILLAGE_LM9", false));
+
+check("ingot is never a scrap line, either way", !drawn("INGOT_LM9", true));
+check("...and is not hidden by pooling", !drawn("INGOT_LM9", false));
 
 console.log(
   `\n${passed} passed, ${failures.length} failed` +
