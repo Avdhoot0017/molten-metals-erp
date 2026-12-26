@@ -22,6 +22,8 @@ import { formatWeight, formatDateTime } from "@/lib/utils";
 import { useGrades } from "@/lib/use-grades";
 import {
   formsForGrade,
+  isScrapPoolGrade,
+  isScrapPoolType,
   materialTypesFor,
   gradeDotStyle,
   gradeTintStyle,
@@ -104,7 +106,7 @@ export default function InventoryPage() {
    * a grade the admin adds in Settings gets its four stock lines, and they
    * have to appear here the moment it exists.
    */
-  const { grades, active: activeGrades } = useGrades();
+  const { grades, active: activeGrades, scrapPool } = useGrades();
   const gradeStyleFor = React.useCallback(
     (name: string) => {
       const index = grades.findIndex((g) => g.name === name);
@@ -194,9 +196,20 @@ export default function InventoryPage() {
 
   const totalAluminum = inventory.reduce((sum, item) => sum + item.quantity, 0);
 
+  /*
+   * While scrap is being pooled, this page shows the pooled line and no other.
+   *
+   * Display only - nothing here changes where a kilo is booked or what may be
+   * charged. All of it is still on the books and still re-meltable from the
+   * production screen; the toggle decides what this page draws, and turning it
+   * off brings every line straight back.
+   */
+  const scrapShown = (type: AluminumType) =>
+    isScrapType(type) && (!scrapPool.enabled || isScrapPoolType(type));
+
   // All recyclable scrap, and the split that makes it up
   const scrapBreakdown = inventory
-    .filter((item) => isScrapType(item.type))
+    .filter((item) => scrapShown(item.type))
     .map((item) => ({
       ...item,
       // Bars share the grade's colour so the scrap split reads as one alloy
@@ -216,15 +229,21 @@ export default function InventoryPage() {
     // The forms this grade is actually held in: five for a real alloy, and
     // for SCRAP0 the one pooled line - the point of it is that the streams
     // are not kept apart, so four empty cards would be a lie
-    const items = formsForGrade(grade.name).map((form) => {
-      const type = materialType(form.form, grade.name);
-      const item = inventory.find((i) => i.type === type);
-      return {
-        type,
-        form,
-        quantity: item?.quantity ?? 0,
-      };
-    });
+    const items = formsForGrade(grade.name)
+      // Ingot always; the scrap forms only while they are being drawn
+      .filter(
+        (form) =>
+          !form.isScrap || scrapShown(materialType(form.form, grade.name))
+      )
+      .map((form) => {
+        const type = materialType(form.form, grade.name);
+        const item = inventory.find((i) => i.type === type);
+        return {
+          type,
+          form,
+          quantity: item?.quantity ?? 0,
+        };
+      });
     const total = items.reduce((sum, i) => sum + i.quantity, 0);
     return {
       ...grade,
@@ -236,7 +255,14 @@ export default function InventoryPage() {
         .filter((i) => i.form.isScrap)
         .reduce((sum, i) => sum + i.quantity, 0),
     };
-  });
+  })
+    /*
+     * While scrap is being pooled, this page collapses to the SCRAP0 line
+     * alone - every alloy's ingot section is hidden until pooling is turned
+     * off, which brings them all straight back. Display only: the ingot stock
+     * is untouched and still charged from the production screen.
+     */
+    .filter((grade) => !scrapPool.enabled || isScrapPoolGrade(grade.name));
 
   const handleExport = async () => {
     setIsExporting(true);
@@ -557,7 +583,13 @@ export default function InventoryPage() {
                 <Recycle className="h-6 w-6 text-amber-600" />
               </div>
               <div>
-                <p className="text-sm text-[var(--muted-foreground)]">Total Scrap</p>
+                {/* Named for what it is actually counting. While pooling is
+                    on this card holds the pooled line alone, and calling that
+                    "Total Scrap" against a total aluminium figure that still
+                    counts every line would simply be wrong. */}
+                <p className="text-sm text-[var(--muted-foreground)]">
+                  {scrapPool.enabled ? `Pooled Scrap (${scrapPool.grade})` : "Total Scrap"}
+                </p>
                 <p className="mt-1 text-2xl font-bold">{formatWeight(totalScrap)}</p>
               </div>
             </div>
