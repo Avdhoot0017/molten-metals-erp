@@ -505,7 +505,157 @@ check("...the pooled line included", drawn("SCRAP_SCRAP0", false));
 check("...and spillage too", drawn("SPILLAGE_LM9", false));
 
 check("ingot is never a scrap line, either way", !drawn("INGOT_LM9", true));
+/*
+ * The scrap legend lists an alloy only when it has a scrap line left to
+ * list. While pooling is on the real alloys have none, so each would have
+ * drawn an empty card reading 0 kg - and a page meant to show SCRAP0 alone
+ * still read as a list of every alloy.
+ */
+{
+  const src = readFileSync("app/(dashboard)/inventory/page.tsx", "utf8");
+  /*
+   * Every alloy keeps its section while pooling is on. A filter once dropped
+   * them all, leaving SCRAP0 standing alone on a page that is meant to show
+   * the foundry's ingot - 393 kg of it went invisible.
+   */
+  check(
+    "pooling never drops a whole alloy section",
+    !/\.filter\(\(grade\) => !scrapPool\.enabled/.test(src)
+  );
+  check(
+    "...and the sections are built from every grade",
+    /const byGrade = grades\.map\(/.test(src)
+  );
+  /*
+   * While pooling, the ingot is gathered into one group three cards across
+   * rather than a section per alloy wrapping a single full-width card.
+   */
+  check(
+    "pooling draws the ingot as one group, three across",
+    /Ingot by alloy/.test(src) &&
+      /scrapPool\.enabled \? \(/.test(src)
+  );
+  check(
+    "...and every alloy still has a card in it",
+    /byGrade\s*\n?\s*\.filter\(\(grade\) => !isScrapPoolGrade\(grade\.name\)\)/.test(src)
+  );
+  check(
+    "the scrap legend skips alloys with no scrap line",
+    /byGrade\s*\n?\s*\.filter\(\(grade\) => grade\.items\.some\(\(item\) => item\.form\.isScrap\)\)/.test(src)
+  );
+}
 check("...and is not hidden by pooling", !drawn("INGOT_LM9", false));
+
+/*
+ * ---- where repaired pieces go, as the bench enters it --------------------
+ *
+ * Rows of "a count and a process", added one at a time, and they have to
+ * account for every piece saved - a piece with nowhere to go vanishes off
+ * the floor. The breakdown of what was rejected where is read-only above it:
+ * a fact about the tray, not something to type over.
+ */
+/*
+ * Each entry a repair bench adds carries its own Done, Rejected and
+ * Accepted, plus the process the accepted ones go on to. The line's own
+ * counts are the sums of the entries, so there is one source of truth.
+ */
+type RepairRow = { count: string; rejected: string; stepId: string };
+const num = (v: string) => parseInt(v) || 0;
+
+const repairProblem = (rows: RepairRow[]): string | null => {
+  const used = rows.filter((r) => num(r.count) > 0 || num(r.rejected) > 0);
+  if (used.length === 0) return "nothing added";
+  for (const r of used) {
+    if (num(r.rejected) > num(r.count)) return "melts more than handled";
+    if (num(r.count) - num(r.rejected) > 0 && !r.stepId) return "no process";
+  }
+  return null;
+};
+const lineTotals = (rows: RepairRow[]) => ({
+  done: rows.reduce((t, r) => t + num(r.count), 0),
+  rejected: rows.reduce((t, r) => t + num(r.rejected), 0),
+});
+
+check(
+  "an entry of 3 done, 1 melted, the rest to a process is complete",
+  repairProblem([{ count: "3", rejected: "1", stepId: "a" }]) === null
+);
+check(
+  "two entries going to different processes are fine",
+  repairProblem([
+    { count: "2", rejected: "0", stepId: "a" },
+    { count: "3", rejected: "0", stepId: "b" },
+  ]) === null
+);
+check(
+  "nothing added at all is refused",
+  repairProblem([]) === "nothing added"
+);
+check(
+  "an entry melting more than it handled is refused",
+  repairProblem([{ count: "2", rejected: "3", stepId: "a" }]) === "melts more than handled"
+);
+check(
+  "an entry with pieces saved but no process is refused",
+  repairProblem([{ count: "3", rejected: "1", stepId: "" }]) === "no process"
+);
+check(
+  "an entry where nothing could be saved needs no process",
+  repairProblem([{ count: "2", rejected: "2", stepId: "" }]) === null
+);
+check(
+  "a blank row left behind is ignored",
+  repairProblem([
+    { count: "3", rejected: "0", stepId: "a" },
+    { count: "", rejected: "", stepId: "" },
+  ]) === null
+);
+
+/* The line's Done and Rejected are the sums, never typed separately. */
+{
+  const totals = lineTotals([
+    { count: "3", rejected: "1", stepId: "a" },
+    { count: "4", rejected: "0", stepId: "b" },
+  ]);
+  check(
+    "the line's counts are the sums of its entries",
+    totals.done === 7 && totals.rejected === 1,
+    JSON.stringify(totals)
+  );
+}
+
+{
+  const src = readFileSync("app/(dashboard)/fettling/page.tsx", "utf8");
+  check(
+    "a repair line does not also show a typable Done of its own",
+    /\{!isRepair && \(\s*\n\s*<div\s*\n\s*className=\{`grid gap-3/.test(src)
+  );
+  check(
+    "each entry carries Done, Rejected, Accepted and the process",
+    /aria-label="Pieces handled"/.test(src) &&
+      /aria-label="Could not be saved"/.test(src) &&
+      /aria-label="Which process"/.test(src)
+  );
+  check(
+    "...and the entry's Accepted is derived, not an input",
+    /num\(row\.count\) - num\(row\.rejected\)/.test(src)
+  );
+  check(
+    "...with an Add button for the next entry",
+    /\{ count: "", rejected: "", stepId: "" \}\]\)/.test(src)
+  );
+  /*
+   * The breakdown is a fact about the tray, so nothing in it may be typed.
+   */
+  {
+    const from = src.indexOf("pieces were rejected at:");
+    const to = src.indexOf("</ul>", from);
+    check(
+      "the breakdown of what was rejected where has no input in it",
+      from !== -1 && to !== -1 && !/<input|<select/.test(src.slice(from, to))
+    );
+  }
+}
 
 console.log(
   `\n${passed} passed, ${failures.length} failed` +

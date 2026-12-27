@@ -254,6 +254,16 @@ interface DraftLine {
   reworkQty: string;
   /** Where repaired pieces rejoin the route. Blank means "where they failed". */
   returnTo: string;
+  /**
+   * Where the repaired pieces go, as the bench enters it: a count and a
+   * station, added a row at a time.
+   *
+   * An ordered list rather than a figure per station, because that is how it
+   * is said on the floor - "2 to riser cutting, 3 to manual filing" - and a
+   * welder adds the rows they need rather than reading past the stations
+   * they are not using.
+   */
+  repairSplit: Array<{ count: string; rejected: string; stepId: string }>;
 }
 
 /** Today's date as YYYY-MM-DD in the browser's timezone. */
@@ -913,6 +923,8 @@ export default function FettlingPage() {
         source: queueKeyOf(i),
         reworkQty: i.reworkQty ? String(i.reworkQty) : "",
         returnTo: i.returnStepId ?? "",
+        // Rows the bench adds as they go
+        repairSplit: [],
       }))
     );
   };
@@ -974,6 +986,8 @@ export default function FettlingPage() {
           source,
           reworkQty: "",
           returnTo: "",
+          // Rows the bench adds as they go
+          repairSplit: [],
         },
       ];
     });
@@ -1054,6 +1068,42 @@ export default function FettlingPage() {
         setFormError(`Enter the parts done for ${part?.partCode ?? "each part"}`);
         return;
       }
+      /*
+       * A repair line's entries, checked before the round trip.
+       *
+       * The line's Done and Rejected are the sums of the entries, so the only
+       * things that can be wrong are an entry with no process, one that melts
+       * more than it handled, or none at all.
+       */
+      if (line.source === COMBINED_REPAIR) {
+        const rows = line.repairSplit ?? [];
+        const used = rows.filter(
+          (r) => (parseInt(r.count) || 0) > 0 || (parseInt(r.rejected) || 0) > 0
+        );
+        if (used.length === 0) {
+          setFormError(
+            `${part?.partCode ?? "That part"}: add what was repaired and where it goes`
+          );
+          return;
+        }
+        for (const r of used) {
+          const handled = parseInt(r.count) || 0;
+          const melted = parseInt(r.rejected) || 0;
+          if (melted > handled) {
+            setFormError(
+              `${part?.partCode ?? "That part"}: one entry melts ${melted} of ${handled} - more than it handled`
+            );
+            return;
+          }
+          if (handled - melted > 0 && !r.stepId) {
+            setFormError(
+              `${part?.partCode ?? "That part"}: choose where each repaired entry goes`
+            );
+            return;
+          }
+        }
+      }
+
       if (rej > done) {
         setFormError(
           `Rejected cannot exceed parts done for ${part?.partCode ?? "a part"}`
@@ -1106,6 +1156,23 @@ export default function FettlingPage() {
           !cutsRunnerRaiser || l.runnerRaiserWeight.trim() === ""
             ? null
             : parseWeightInput(l.runnerRaiserWeight),
+        /*
+         * How the welder divided a combined repair across the queues.
+         *
+         * Two rows naming the same station are added together: the server
+         * stores one row per queue and destination, so sending the same
+         * pieces to the same place twice is the same pieces twice.
+         */
+        repairSplit:
+          l.source === COMBINED_REPAIR
+            ? (l.repairSplit ?? [])
+                .map((r) => ({
+                  routeStepId: r.stepId,
+                  count: parseInt(r.count) || 0,
+                  rejected: parseInt(r.rejected) || 0,
+                }))
+                .filter((r) => r.count > 0)
+            : [],
         /*
          * Which alloy this line's scrap belongs to.
          *
@@ -1811,7 +1878,8 @@ export default function FettlingPage() {
                       {isRepair && pilesFor(line.partId).length > 0 && (
                         <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-2.5">
                           <p className="text-xs font-medium text-amber-900">
-                            These {pilesFor(line.partId).reduce((s, p) => s + p.available, 0)}{" "}
+                            These{" "}
+                            {pilesFor(line.partId).reduce((t, p) => t + p.available, 0)}{" "}
                             pieces were rejected at:
                           </p>
                           <ul className="mt-1 space-y-0.5">
@@ -1823,16 +1891,10 @@ export default function FettlingPage() {
                                 <span>
                                   {pile.step.sequence}. {pile.step.activityType.name}
                                 </span>
-                                <span className="font-semibold">
-                                  {pile.available}
-                                </span>
+                                <span className="font-semibold">{pile.available}</span>
                               </li>
                             ))}
                           </ul>
-                          <p className="mt-1.5 text-xs text-amber-800">
-                            Whatever you save goes back to the bench it failed
-                            at. Oldest station first.
-                          </p>
                         </div>
                       )}
 
@@ -1976,12 +2038,25 @@ export default function FettlingPage() {
                                 source: value,
                                 // The return step belongs to the old queue
                                 returnTo: "",
+                                // Nothing said yet: the server divides oldest station first
+                                repairSplit: [],
                               })
                             }
                           />
                         </div>
                       )}
 
+                      {/*
+                        * The line's own counts, for every bench except repair.
+                        *
+                        * A repair line carries them on each entry instead -
+                        * the bench works a tray a handful at a time and each
+                        * handful has its own destination - and the line's
+                        * figures are the sums of those. Showing a second,
+                        * typable Done here would be two sources of truth for
+                        * the same number.
+                        */}
+                      {!isRepair && (
                       <div
                         className={`grid gap-3 ${
                           isRejectPile ? "grid-cols-2" : "grid-cols-3"
@@ -2051,6 +2126,196 @@ export default function FettlingPage() {
                           </>
                         )}
                       </div>
+                      )}
+
+                      {/*
+                        * One entry per batch of repaired pieces: how many were
+                        * handled, how many could not be saved, and where the
+                        * rest go.
+                        *
+                        * The bench works a tray a few at a time and each
+                        * handful has its own answer - "3 done, 1 to the melt,
+                        * the other 2 to riser cutting" - so the counts belong
+                        * ON the entry rather than once at the top with a
+                        * separate list of destinations underneath. Accepted is
+                        * the difference and is never typed.
+                        *
+                        * The line's own Done and Rejected are the sums of
+                        * these, kept in step as they are typed, so everything
+                        * downstream - the weights, the day's totals - reads
+                        * the same figures it always did.
+                        */}
+                      {isRepair && pilesFor(line.partId).length > 0 && (() => {
+                        const route =
+                          parts.find((p) => p.id === line.partId)?.routeSteps ?? [];
+                        const rows = line.repairSplit ?? [];
+                        const waiting = pilesFor(line.partId).reduce(
+                          (t, p) => t + p.available,
+                          0
+                        );
+                        const num = (v: string) => parseInt(v) || 0;
+                        const handled = rows.reduce((t, r) => t + num(r.count), 0);
+                        const melted = rows.reduce((t, r) => t + num(r.rejected), 0);
+                        /*
+                         * Writing the sums onto the line as the rows change
+                         * keeps one source of truth: the rows. Done and
+                         * Rejected are not typed on a repair line at all.
+                         */
+                        const setRows = (
+                          next: Array<{ count: string; rejected: string; stepId: string }>
+                        ) =>
+                          updateLine(line.key, {
+                            repairSplit: next,
+                            partsCompleted: String(
+                              next.reduce((t, r) => t + num(r.count), 0)
+                            ),
+                            partsRejected: String(
+                              next.reduce((t, r) => t + num(r.rejected), 0)
+                            ),
+                          });
+                        return (
+                          <div className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--card)] p-4">
+                            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                              <p className="text-sm font-semibold text-[var(--foreground)]">
+                                What was repaired, and where it goes
+                              </p>
+                              <p className="text-xs text-[var(--muted-foreground)]">
+                                {handled} of {waiting} waiting
+                              </p>
+                            </div>
+
+                            {rows.length === 0 && (
+                              <p className="mb-3 text-xs text-[var(--muted-foreground)]">
+                                Add an entry for each handful you worked - how
+                                many, how many could not be saved, and where the
+                                rest go.
+                              </p>
+                            )}
+
+                            {rows.length > 0 && (
+                              <div className="space-y-3">
+                                {rows.map((row, idx) => {
+                                  const accepted = Math.max(
+                                    0,
+                                    num(row.count) - num(row.rejected)
+                                  );
+                                  const over = num(row.rejected) > num(row.count);
+                                  const edit = (patch: Partial<typeof row>) =>
+                                    setRows(
+                                      rows.map((r, i) => (i === idx ? { ...r, ...patch } : r))
+                                    );
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className="rounded-lg border border-[var(--border)] bg-[var(--background)] p-3"
+                                    >
+                                      <div className="mb-2 flex items-center justify-between">
+                                        <span className="text-xs font-medium uppercase tracking-wide text-[var(--muted-foreground)]">
+                                          Entry {idx + 1}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove entry ${idx + 1}`}
+                                          title="Remove"
+                                          onClick={() =>
+                                            setRows(rows.filter((_, i) => i !== idx))
+                                          }
+                                          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--muted-foreground)] hover:bg-[var(--muted)] hover:text-[var(--error)]"
+                                        >
+                                          <X className="h-4 w-4" />
+                                        </button>
+                                      </div>
+
+                                      {/* Two to a row: the pair that is typed,
+                                          then the pair that follows from it */}
+                                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                        <Input
+                                          label="Done"
+                                          type="number"
+                                          min="0"
+                                          placeholder="0"
+                                          aria-label="Pieces handled"
+                                          value={row.count}
+                                          onChange={(e) => edit({ count: e.target.value })}
+                                        />
+                                        <Input
+                                          label="Rejected"
+                                          type="number"
+                                          min="0"
+                                          placeholder="0"
+                                          aria-label="Could not be saved"
+                                          error={over ? "More than done" : undefined}
+                                          value={row.rejected}
+                                          onChange={(e) => edit({ rejected: e.target.value })}
+                                        />
+                                        {/* Accepted is the difference, so it
+                                            cannot be entered wrong */}
+                                        <div>
+                                          <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
+                                            Accepted
+                                          </span>
+                                          <div className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--muted)] px-3 font-semibold text-green-700">
+                                            {accepted}
+                                          </div>
+                                        </div>
+                                        <div>
+                                          <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
+                                            Goes to
+                                          </span>
+                                          <select
+                                            aria-label="Which process"
+                                            value={row.stepId}
+                                            onChange={(e) => edit({ stepId: e.target.value })}
+                                            disabled={accepted === 0}
+                                            className="h-10 w-full rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 text-sm text-[var(--foreground)] disabled:cursor-not-allowed disabled:bg-[var(--muted)] disabled:text-[var(--muted-foreground)]"
+                                          >
+                                            <option value="">
+                                              {accepted === 0
+                                                ? "Nothing saved"
+                                                : "Choose the process"}
+                                            </option>
+                                            {route.map((st) => (
+                                              <option key={st.id} value={st.id}>
+                                                {st.sequence}. {st.activityType.name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[var(--border)] pt-3">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() =>
+                                  setRows([...rows, { count: "", rejected: "", stepId: "" }])
+                                }
+                              >
+                                <Plus className="mr-1 h-4 w-4" />
+                                Add entry
+                              </Button>
+                              {rows.length > 0 && (
+                                <span
+                                  className={`text-sm ${
+                                    handled > waiting
+                                      ? "font-medium text-[var(--error)]"
+                                      : "text-[var(--muted-foreground)]"
+                                  }`}
+                                >
+                                  {handled} handled
+                                  {melted > 0 ? `, ${melted} to the melt` : ""}
+                                  {handled > waiting ? " - more than are waiting" : ""}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/*
                         * The runner & riser cut off this part's castings.
@@ -2176,16 +2441,20 @@ export default function FettlingPage() {
                         if (scrapPool.enabled && !line.gradeId) {
                           return (
                             <div className="mt-3 max-w-xs">
-                              <span className="block text-sm font-medium text-[var(--foreground)]">
+                              <span className="mb-1.5 block text-sm font-medium text-[var(--foreground)]">
                                 Scrap goes to alloy
                               </span>
-                              <p className="mt-1 text-sm text-[var(--foreground)]">
+                              {/* Shown as a field, not a sentence: it sits
+                                  where the picker sits when pooling is off, so
+                                  it has to read as the same thing settled
+                                  rather than as missing markup. */}
+                              <div className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--muted)] px-3 text-sm font-semibold text-[var(--foreground)]">
                                 {scrapPool.grade}
-                              </p>
-                              <p className="mt-1.5 text-xs text-[var(--muted)]">
+                              </div>
+                              <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
                                 All scrap is being pooled into {scrapPool.grade}
-                                {nominal ? ` rather than split by alloy` : ""}.
-                                An admin can turn that off in Settings.
+                                {nominal ? " rather than split by alloy" : ""}. An
+                                admin can turn that off in Settings.
                               </p>
                             </div>
                           );
@@ -2222,7 +2491,7 @@ export default function FettlingPage() {
                                 next heat out of spec.
                               </p>
                             ) : (
-                              <p className="mt-1.5 text-xs text-[var(--muted)]">
+                              <p className="mt-1.5 text-xs text-[var(--muted-foreground)]">
                                 {booked
                                   ? `Scrap off these castings is booked as ${booked.name}.`
                                   : "No heat has poured this part yet - the part's own alloy is used."}

@@ -82,6 +82,16 @@ export interface NormalisedItem {
   /** Set when this line repairs rejects instead of working the route. */
   reworkFromStepId: string | null;
   /**
+   * Where a repair line sends the pieces it saved: a count and a station,
+   * "2 to riser cutting, 3 to manual filing".
+   *
+   * That is the only thing the bench decides. Which queue each piece came
+   * out of is bookkeeping - the tray is mixed and the oldest bench is
+   * cleared first. Null means they did not say, and each piece goes back to
+   * the station that rejected it.
+   */
+  repairSplit: Array<{ routeStepId: string; count: number; rejected: number }> | null;
+  /**
    * Set when this line clears a station's REJECTED-CASTING pile - castings
    * turned down at the furnace that still need this station's work before
    * they can be melted. Nothing from this pile rejoins the route.
@@ -274,6 +284,26 @@ export async function normaliseItems(
       reworkFromStepId: null,
       rejectFromStepId: null,
       returnStepId: null,
+      /*
+       * How the welder divided their count across the queues, when they said.
+       *
+       * Read permissively: a malformed entry is treated as "not said" and the
+       * oldest-first division below stands, rather than refusing a day's work
+       * over the shape of an optional field. The counts themselves ARE
+       * checked, against the piles, where they are used.
+       */
+      repairSplit: Array.isArray(line.repairSplit)
+        ? (line.repairSplit as Array<Record<string, unknown>>)
+            .map((r) => ({
+              routeStepId: String(r?.routeStepId ?? ""),
+              count: Math.max(0, Math.trunc(Number(r?.count) || 0)),
+              rejected: Math.max(0, Math.trunc(Number(r?.rejected) || 0)),
+            }))
+            // An entry with no station is kept: a handful where nothing
+            // could be saved has nowhere to send anything, which is a real
+            // answer and not a missing one
+            .filter((r) => r.count > 0)
+        : null,
       // Carried through so the route resolution below can read them
       source: typeof line.source === "string" ? line.source : null,
       returnTo: typeof line.returnTo === "string" ? line.returnTo : null,
@@ -578,10 +608,16 @@ export async function normaliseItems(
       select: { partId: true, routeStepId: true, quantity: true },
     });
 
+    // Station names, so a refusal can say which bench it means
+    const stationNames = await processNamesFor(routes);
+    const nameOfStep = (route: RouteStepRef[], stepId: string) =>
+      stationNames.get(route.find((r) => r.id === stepId)?.activityTypeId ?? "") ??
+      "that station";
+
     for (const item of combined) {
       const route = routes.get(item.partId) ?? [];
       const code = partCodes.get(item.partId) ?? "That part";
-      const mine = piles
+      let mine = piles
         .filter((p) => p.partId === item.partId && p.routeStepId)
         .sort(
           (a, b) =>
@@ -597,45 +633,142 @@ export async function normaliseItems(
         };
       }
 
+      /*
+       * Each entry the bench added: so many handled, so many of them melted,
+       * and the station the rest go on to.
+       *
+       * "3 done, 1 to the melt, the other 2 to riser cutting" - one row, said
+       * the way it is said on the floor. Which queue the pieces came OUT of
+       * is bookkeeping: the tray is mixed, the oldest bench is cleared first,
+       * and nobody there cares.
+       *
+       * No entries means the bench said nothing, and every piece goes back to
+       * the station that rejected it, which is what this always did.
+       */
+      const split = (item.repairSplit ?? []).reduce<
+        Map<string, { routeStepId: string; count: number; rejected: number }>
+      >((acc, row) => {
+        // Two entries naming one station are one row: the store holds a row
+        // per queue and destination, so the same pair twice is the same
+        // pieces twice
+        const seen = acc.get(row.routeStepId || "(melt)");
+        if (seen) {
+          seen.count += row.count;
+          seen.rejected += row.rejected;
+        } else acc.set(row.routeStepId || "(melt)", { ...row });
+        return acc;
+      }, new Map());
+
       let toDo = item.partsCompleted;
       let toScrap = item.partsRejected;
       let weightLeft = item.rejectedWeight;
-      // Carried onto the first row only - see the push below
+      // Carried onto the first row only, so a weight is never split across
+      // a breakdown nobody weighed
       let runnerLeft = item.runnerRaiserWeight;
 
-      for (const pile of mine) {
-        if (toDo <= 0) break;
-        const take = Math.min(toDo, pile.quantity);
-        const scrapped = Math.min(toScrap, take);
-        toDo -= take;
-        toScrap -= scrapped;
-
-        // The weighed scrap belongs to the pieces actually melted, so it is
-        // carried on whichever rows account for them
+      const push = (
+        pileStepId: string,
+        handled: number,
+        melted: number,
+        destination: string | null
+      ) => {
         let weightHere: number | null = null;
-        if (weightLeft !== null && scrapped > 0) {
-          weightHere = toScrap === 0 ? weightLeft : null;
-          if (toScrap === 0) weightLeft = null;
+        if (weightLeft !== null && melted > 0) {
+          weightHere = toScrap - melted === 0 ? weightLeft : null;
+          if (toScrap - melted === 0) weightLeft = null;
         }
-
         expanded.push({
           partId: item.partId,
-          partsCompleted: take,
-          partsRejected: scrapped,
+          partsCompleted: handled,
+          partsRejected: melted,
           rejectedWeight: weightHere,
-          // The whole line's runner weight rides on its first row. Splitting
-          // it across piles would invent a breakdown nobody weighed.
           runnerRaiserWeight: runnerLeft,
           gradeId: item.gradeId,
           reworkQty: 0,
           routeStepId: null,
-          reworkFromStepId: pile.routeStepId,
+          reworkFromStepId: pileStepId,
           rejectFromStepId: null,
-          // Saved pieces go back to the station that rejected them - with the
-          // piles combined there is no single answer to ask for
-          returnStepId: pile.routeStepId,
+          returnStepId: destination,
+          repairSplit: null,
         });
         runnerLeft = null;
+        toDo -= handled;
+        toScrap -= melted;
+      };
+
+      if (split.size > 0) {
+        const rows = [...split.values()].sort(
+          (a, b) =>
+            (route.find((st) => st.id === a.routeStepId)?.sequence ?? 0) -
+            (route.find((st) => st.id === b.routeStepId)?.sequence ?? 0)
+        );
+        let handledTotal = 0;
+        let meltedTotal = 0;
+        for (const row of rows) {
+          const saved = row.count - row.rejected;
+          if (saved > 0 && !route.some((r) => r.id === row.routeStepId)) {
+            return {
+              ok: false,
+              error: row.routeStepId
+                ? `${nameOfStep(route, row.routeStepId)} is not a station on ${code}'s route.`
+                : `One entry saved ${saved} piece${saved === 1 ? "" : "s"} without saying where ${saved === 1 ? "it goes" : "they go"}.`,
+            };
+          }
+          if (row.rejected > row.count) {
+            return {
+              ok: false,
+              error: `One entry melts ${row.rejected} of ${row.count} - more than it handled.`,
+            };
+          }
+          handledTotal += row.count;
+          meltedTotal += row.rejected;
+        }
+        if (handledTotal !== item.partsCompleted || meltedTotal !== item.partsRejected) {
+          return {
+            ok: false,
+            error: `Those entries account for ${handledTotal} handled and ${meltedTotal} melted, but the line says ${item.partsCompleted} and ${item.partsRejected}. They have to match.`,
+          };
+        }
+
+        /*
+         * Each entry takes its pieces off the queues, oldest bench first.
+         *
+         * One entry can span two queues, so it becomes a row per queue it
+         * reaches into - the store keys a row by its queue AND its
+         * destination. The melted ones are counted off the entry's first
+         * chunk, which keeps the weighed scrap on a row that accounts for it.
+         */
+        const left = new Map(mine.map((pm) => [pm.routeStepId as string, pm.quantity]));
+        for (const row of rows) {
+          let need = row.count;
+          let melt = row.rejected;
+          for (const pile of mine) {
+            if (need <= 0) break;
+            const here = left.get(pile.routeStepId as string) ?? 0;
+            if (here <= 0) continue;
+            const take = Math.min(need, here);
+            const melted = Math.min(melt, take);
+            left.set(pile.routeStepId as string, here - take);
+            need -= take;
+            melt -= melted;
+            /*
+             * The melted pieces and the ones going on are two rows, not one:
+             * a row carries a single destination, and scrap has none.
+             */
+            if (melted > 0) push(pile.routeStepId as string, melted, melted, null);
+            if (take - melted > 0) {
+              push(pile.routeStepId as string, take - melted, 0, row.routeStepId);
+            }
+          }
+        }
+      } else {
+        // Nothing said: oldest bench first, each piece back where it failed
+        for (const pile of mine) {
+          if (toDo <= 0) break;
+          const take = Math.min(toDo, pile.quantity);
+          const melted = Math.min(toScrap, take);
+          push(pile.routeStepId as string, take, melted, pile.routeStepId);
+        }
       }
     }
   }
@@ -659,6 +792,8 @@ export async function normaliseItems(
     reworkFromStepId: i.reworkFromStepId,
     rejectFromStepId: i.rejectFromStepId,
     returnStepId: i.returnStepId,
+    // Only a combined line carries one, and those were expanded above
+    repairSplit: null,
   })),
   ];
 
@@ -689,6 +824,18 @@ export async function normaliseItems(
       ])
     ),
   };
+}
+
+/**
+ * The columns a fettling line actually has.
+ *
+ * `repairSplit` is how the welder divided a combined repair across the queues
+ * it drew from. It is an instruction for the parser, not a column - the
+ * division it describes is already expressed as one row per queue - so it is
+ * dropped here rather than handed to Prisma as a field that does not exist.
+ */
+function itemColumns(items: NormalisedItem[]) {
+  return items.map(({ repairSplit: _split, ...columns }) => columns);
 }
 
 /** Process names for the steps in these routes, so refusals name the station. */
@@ -1114,18 +1261,19 @@ if (!canRecordFettlingActivity(session)) {
      * which meant the afternoon's work was either lost or typed over the
      * morning's.
      */
-    const clash = await prisma.fettlingActivity.findFirst({
-      where: { employeeId, date: workDate, activityTypeId: bodyActivityTypeId },
-      include: { activityType: { select: { name: true } } },
-    });
-    if (clash) {
-      return NextResponse.json(
-        {
-          error: `${employee.name} already has a ${clash.activityType.name} entry for this day - open it and edit instead`,
-        },
-        { status: 409 }
-      );
-    }
+    /*
+     * A second entry for the same station on the same day is allowed.
+     *
+     * It used to be refused as a duplicate, which was right until repair
+     * existed: a casting rejected at riser cutting comes back from the
+     * welding bench to riser cutting, so the same man cuts risers on the
+     * same part twice in a day - the second pass on pieces that were not
+     * work when he made the first entry.
+     *
+     * Nothing is lost by allowing it. The piece ledger is the real guard: an
+     * entry can only move pieces actually standing at its station, so a
+     * duplicate typed by mistake is refused for want of pieces.
+     */
 
     // A rejected casting is scrap metal, so the entry and the stock movement
     // are one act - either both land or neither does
@@ -1137,7 +1285,7 @@ if (!canRecordFettlingActivity(session)) {
           date: workDate,
           partsCompleted: parsed.completed,
           partsRejected: parsed.rejected,
-          items: { create: parsed.items },
+          items: { create: itemColumns(parsed.items) },
           notes: notes?.trim() || null,
           recordedBy: session.id,
         },
@@ -1327,39 +1475,13 @@ if (!canRecordFettlingActivity(session)) {
     }
 
     /*
-     * Moving an entry onto a job the employee already did that day.
+     * Moving an entry onto a job the employee already did that day is fine.
      *
-     * One entry per employee per day per activity, so changing the process -
-     * or the date - can collide with one of their other entries. Without this
-     * the unique index raised a constraint error that surfaced as "Failed to
-     * update", which tells the admin nothing about what to do next.
+     * This used to be refused, because the unique index would have raised a
+     * constraint error that surfaced as a bare "Failed to update". The index
+     * is gone - a man may work the same station twice in a day, which is what
+     * repair makes routine - so there is nothing left to collide with.
      */
-    if (
-      putActivityTypeId !== undefined ||
-      workDate !== undefined ||
-      employeeId !== undefined
-    ) {
-      const clash = await prisma.fettlingActivity.findFirst({
-        where: {
-          employeeId: employeeId ?? existing.employeeId,
-          date: workDate ?? existing.date,
-          activityTypeId: putActivityTypeId ?? existing.activityTypeId,
-          id: { not: id },
-        },
-        include: {
-          activityType: { select: { name: true } },
-          employee: { select: { name: true } },
-        },
-      });
-      if (clash) {
-        return NextResponse.json(
-          {
-            error: `${clash.employee.name} already has a separate ${clash.activityType.name} entry for that day. Merge the counts into one of them, or delete the other first.`,
-          },
-          { status: 409 }
-        );
-      }
-    }
 
     // The lines are replaced wholesale when they are sent. Patching them
     // individually would need a per-line id in the payload for no gain - the
@@ -1393,7 +1515,7 @@ if (!canRecordFettlingActivity(session)) {
             ? {
                 partsCompleted: parsed.completed,
                 partsRejected: parsed.rejected,
-                items: { deleteMany: {}, create: parsed.items },
+                items: { deleteMany: {}, create: itemColumns(parsed.items) },
               }
             : {}),
           ...(notes !== undefined ? { notes: notes?.trim() || null } : {}),

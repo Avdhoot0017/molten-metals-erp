@@ -255,14 +255,17 @@ export default function InventoryPage() {
         .filter((i) => i.form.isScrap)
         .reduce((sum, i) => sum + i.quantity, 0),
     };
-  })
-    /*
-     * While scrap is being pooled, this page collapses to the SCRAP0 line
-     * alone - every alloy's ingot section is hidden until pooling is turned
-     * off, which brings them all straight back. Display only: the ingot stock
-     * is untouched and still charged from the production screen.
-     */
-    .filter((grade) => !scrapPool.enabled || isScrapPoolGrade(grade.name));
+  });
+  /*
+   * Every alloy keeps its section while scrap is pooled - this used to drop
+   * them all and leave SCRAP0 standing alone.
+   *
+   * Pooling is about where SCRAP goes. Ingot is bought, not generated, and it
+   * is what the furnace is charged with, so hiding it took the one screen
+   * that shows the foundry's raw metal and left it blank. The scrap FORMS are
+   * hidden inside each section instead - see the filter on `items` above -
+   * which is the whole of what the mode changes here.
+   */
 
   const handleExport = async () => {
     setIsExporting(true);
@@ -474,8 +477,153 @@ export default function InventoryPage() {
         </CardContent>
       </Card>
 
-      {/* Stock by alloy. One section per grade, the four forms in the same
-          order inside each, so the columns line up down the page. */}
+      {/*
+        * Stock by alloy, laid out two ways.
+        *
+        * Normally one section per grade, its five forms in the same order
+        * inside each so the columns line up down the page.
+        *
+        * While scrap is pooled an alloy holds one thing - its ingot - and a
+        * section per grade meant six headings each wrapping a single card,
+        * stretched across a full row. So the ingot is gathered into one
+        * group, three cards across, and the pooled line gets a section of its
+        * own underneath. Same figures, a layout that fits them.
+        */}
+      {scrapPool.enabled ? (
+        <div className="space-y-5">
+          {/* Ingot, every alloy together */}
+          <div>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Package className="h-4 w-4 text-[var(--primary)]" />
+                <h3 className="text-base font-semibold text-[var(--foreground)]">
+                  Ingot by alloy
+                </h3>
+                <span className="text-sm text-[var(--muted-foreground)]">
+                  Bought in and charged into the furnace
+                </span>
+              </div>
+              <span className="text-sm font-semibold text-[var(--foreground)]">
+                {formatWeight(
+                  byGrade.reduce((sum, g) => sum + g.ingot, 0)
+                )}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {byGrade
+                .filter((grade) => !isScrapPoolGrade(grade.name))
+                .map((grade) => {
+                  const ingotTotal = byGrade.reduce((sum, g) => sum + g.ingot, 0);
+                  const share =
+                    ingotTotal > 0 ? (grade.ingot / ingotTotal) * 100 : 0;
+                  return (
+                    <Card
+                      key={grade.id}
+                      className={`transition-shadow hover:shadow-md ${
+                        grade.ingot === 0 ? "opacity-60" : ""
+                      }`}
+                    >
+                      <CardContent className="flex h-full flex-col p-5">
+                        <div className="flex items-start justify-between">
+                          <div
+                            className="rounded-lg p-2.5"
+                            style={gradeTintStyle(grade, grade.gradeIndex)}
+                          >
+                            <Package className="h-5 w-5 text-[var(--primary)]" />
+                          </div>
+                          <Badge variant="outline" className="text-xs">
+                            {share.toFixed(1)}% of ingot
+                          </Badge>
+                        </div>
+                        {/* The alloy IS the card here - there is no section
+                            heading above it to carry the name */}
+                        <p className="mt-3 flex items-center gap-2 text-sm font-medium text-[var(--foreground)]">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full"
+                            style={gradeDotStyle(grade, grade.gradeIndex)}
+                          />
+                          {grade.name} Ingot
+                        </p>
+                        <p className="mt-0.5 text-xl font-bold">
+                          {formatWeight(grade.ingot)}
+                        </p>
+                        <div className="mt-auto pt-4">
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[var(--muted)]">
+                            <div
+                              className="h-full rounded-full transition-all duration-500"
+                              style={{
+                                ...gradeDotStyle(grade, grade.gradeIndex),
+                                width: `${share}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* The pooled line, on its own */}
+          {byGrade
+            .filter((grade) => isScrapPoolGrade(grade.name))
+            .map((grade) => (
+              <div key={grade.id}>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Recycle className="h-4 w-4 text-amber-600" />
+                    <h3 className="text-base font-semibold text-[var(--foreground)]">
+                      {grade.name}
+                    </h3>
+                    <span className="text-sm text-[var(--muted-foreground)]">
+                      {grade.description}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-sm">
+                    <span className="font-semibold text-[var(--foreground)]">
+                      {formatWeight(grade.total)}
+                    </span>
+                    <Badge variant="outline" className="text-xs">
+                      {totalAluminum > 0
+                        ? ((grade.total / totalAluminum) * 100).toFixed(1)
+                        : 0}
+                      % of all metal
+                    </Badge>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {grade.items.map((item) => (
+                    <Card key={item.type} className="transition-shadow hover:shadow-md">
+                      <CardContent className="flex h-full flex-col p-5">
+                        <div className="flex items-start justify-between">
+                          <div className="rounded-lg bg-amber-100 p-2.5">
+                            <Recycle className="h-5 w-5 text-amber-600" />
+                          </div>
+                          <Badge variant="outline" className="text-xs">
+                            100.0%
+                          </Badge>
+                        </div>
+                        <p className="mt-3 text-sm text-[var(--muted-foreground)]">
+                          {item.form.label}
+                        </p>
+                        <p className="mt-0.5 text-xl font-bold">
+                          {formatWeight(item.quantity)}
+                        </p>
+                        <div className="mt-auto pt-4">
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[var(--muted)]">
+                            <div className="h-full w-full rounded-full bg-amber-500" />
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
+              </div>
+            ))}
+        </div>
+      ) : (
       <div className="space-y-5">
         {byGrade.map((grade) => (
           <div key={grade.id}>
@@ -506,7 +654,15 @@ export default function InventoryPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {/* Four across for the five forms an alloy is normally held in;
+                three while scrap is pooled, when a section carries its ingot
+                card alone and a quarter-width card leaves the row mostly
+                empty. */}
+            <div
+              className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${
+                scrapPool.enabled ? "lg:grid-cols-3" : "lg:grid-cols-4"
+              }`}
+            >
               {grade.items.map((item) => {
                 const Icon = item.form.isScrap ? Recycle : Package;
                 // Share within the grade, not of everything - inside an LM9
@@ -573,6 +729,7 @@ export default function InventoryPage() {
           </div>
         ))}
       </div>
+      )}
 
       {/* Total Scrap with its segment breakdown */}
       <Card>
@@ -618,9 +775,17 @@ export default function InventoryPage() {
           </div>
 
           {/* Legend, grouped the same way as the cards above: one column per
-              alloy, the three scrap streams listed inside it */}
+              alloy, the scrap streams listed inside it.
+
+              Only the alloys that have a scrap line to list. While scrap is
+              pooled the real alloys have none - their streams are not drawn -
+              so each would have rendered an empty card reading 0 kg, and a
+              page meant to show SCRAP0 alone still looked like a list of
+              every alloy. */}
           <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
-            {byGrade.map((grade) => (
+            {byGrade
+              .filter((grade) => grade.items.some((item) => item.form.isScrap))
+              .map((grade) => (
               <div
                 key={grade.id}
                 className="rounded-lg border border-[var(--border)] p-3"
