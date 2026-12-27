@@ -321,18 +321,24 @@ model FettlingActivity {
   user         User                   @relation(fields: [recordedBy], references: [id])
   items        FettlingActivityItem[]
 
-  // One record per employee per day - the day's work, broken down by part
   /**
-   * /**
-   * /**
-   * One entry per employee, per day, per activity.
-   * It used to be one per employee per day, which made a man who cut risers
-   * in the morning and fettled in the afternoon unrecordable - the second job
-   * came back as "already has an entry for this day". Uniqueness belongs a
-   * level down: a second entry for the SAME activity on the same day is still
-   * a correction of the first, which is what the old rule was protecting.
+   * A day's work for one employee, broken down by part. NOT unique.
+   * It was unique on employee + date + activity, so a man could record each
+   * station once a day and a second entry came back as "already has an entry
+   * for this day - open it and edit instead". That rule was protecting
+   * against a correction being typed as a new row, and it worked until
+   * repair existed.
+   * It cannot hold now. A casting rejected at riser cutting goes to the
+   * welding bench and comes back to riser cutting, so the same man genuinely
+   * cuts risers on the same part twice in one day - the second time on pieces
+   * that did not exist as work when he made the first entry. Refusing that
+   * forced the shop to either lose the repair pass or type it over the
+   * morning's count, which is the double-counting the rule was meant to stop.
+   * What replaces it is the piece ledger: an entry can only move pieces that
+   * are actually standing at its station, so a duplicate typed by mistake is
+   * refused for want of pieces rather than for want of uniqueness.
    */
-  @@unique([employeeId, date, activityTypeId], map: "fettling_activities_employee_date_activity_key")
+  @@index([employeeId, date])
   @@index([date])
   @@index([activityTypeId])
   @@map("fettling_activities")
@@ -453,13 +459,18 @@ model FettlingActivityItem {
    * cannot express here (it has no "where" on @@unique):
    * one row per part for ROUTE work   (reworkFromStepId AND rejectFromStepId
    * both NULL)
-   * one row per part PER PILE for repair     (reworkFromStepId IS NOT NULL)
+   * one row per part PER PILE AND DESTINATION for repair
+   * (reworkFromStepId IS NOT NULL)
    * one row per part PER PILE for the reject queue
    * (rejectFromStepId IS NOT NULL)
    * A welder working a part's rejects from two different stations needs a row
-   * for each; a second row for the SAME pile is still refused, which is what
-   * stops the same pieces being counted twice. See the migration
-   * 20261004000000_repair_rows_per_pile.
+   * for each, and the destination is part of the key because the bench now
+   * says where the saved pieces go: six taken off the de-coring queue may
+   * leave for two different stations, which is two rows sharing a queue. A
+   * second row for the same queue AND the same destination is still refused,
+   * which is what stops the same pieces being counted twice. See the
+   * migrations 20261004000000_repair_rows_per_pile and
+   * 20261227010000_repair_rows_per_destination.
    */
   @@index([activityId])
   @@index([partId])
@@ -736,6 +747,7 @@ model PurchaseOrder {
   quantity      Float // Weight in grams
   // The ingot grade ordered. Delivery adds the quantity to this grade's stock.
   /**
+   * /**
    * /**
    * /**
    * Which stock line this ingot is bought into, as "INGOT_<grade>".
@@ -1047,6 +1059,7 @@ model ProductionRecord {
 
   // Scrap generated (in grams)
   /**
+   * /**
    * /**
    * /**
    * DEPRECATED as an entry field - still the stored total and still the
